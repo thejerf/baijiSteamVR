@@ -179,6 +179,11 @@ int main(int argc, char* argv[])
   setenv("QT_XCB_NO_XI2", "1", true);
 #endif
 #ifdef BAIJI_STEAMVR
+  // Keep the Vulkan driver loaded once a game has used it. Mesa's Turnip registers thread-exit
+  // cleanup on threads that called it, so unloading it with the game's VkInstance crashes the next
+  // of those threads to exit (seen when stopping a game in Flat mode).
+  setenv("VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING", "1", true);
+
   // Native Wayland when the session offers it, else X11 (Qt tries the platforms in order). Only an
   // advertised display counts: Qt would otherwise probe the "wayland-0" socket, which can belong to
   // another session, such as the nested desktop while Baiji runs in gamescope. gamescope's own

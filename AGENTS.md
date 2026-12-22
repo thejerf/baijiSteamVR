@@ -46,6 +46,9 @@
   surface has no size of its own, so `RenderWidget` passes it on through
   `Presenter::SetHostSurfaceSize`. The XInput2 keyboard/mouse device exists only on X11; evdev
   covers Wayland. `compile-cross-sdk.sh` stages both Qt platform plugins.
+- `VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1` is set at startup (GUI and `baiji-nogui`): Turnip
+  leaves thread-exit cleanup behind, so letting the loader unload it when a Flat game stops crashes
+  the next exiting thread. Keeping only Baiji's own libvulkan handle open does not prevent it.
 - The Frame controller profile (`/interaction_profiles/valve/frame_controller_valve`) must be
   suggested once: a second suggestion replaces the first. Baiji's block is kept and upstream's
   removed; the Frame's X/Y/bumper/View also feed upstream's `button_4`/`button_3`/
