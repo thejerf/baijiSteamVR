@@ -10,11 +10,14 @@
 
 #include <OptionParser.h>
 #include <ed25519.h>
+#include <fmt/format.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
 #include <zlib.h>
 
+#ifdef _WIN32
 #include "Common/CommonFuncs.h"
+#endif
 #include "Common/CommonPaths.h"
 #include "Common/FileUtil.h"
 #include "Common/HttpRequest.h"
@@ -30,16 +33,17 @@
 #endif
 
 #ifdef _WIN32
-#include <Windows.h>
+#include <windows.h>
 #include <filesystem>
 #endif
 
 // Refer to docs/autoupdate_overview.md for a detailed overview of the autoupdate process
 
-// Public key used to verify update manifests.
+// Public key used to verify update manifests. DolphinXR signs its own releases
+// (Tools/dolphinxr-update.py), so the updater refuses upstream's manifests.
 const std::array<u8, 32> UPDATE_PUB_KEY = {
-    0x2a, 0xb3, 0xd1, 0xdc, 0x6e, 0xf5, 0x07, 0xf6, 0xa0, 0x6c, 0x7c, 0x54, 0xdf, 0x54, 0xf4, 0x42,
-    0x80, 0xa6, 0x28, 0x8b, 0x6d, 0x70, 0x14, 0xb5, 0x4c, 0x34, 0x95, 0x20, 0x4d, 0xd4, 0xd3, 0x5d};
+    0xcd, 0xc3, 0xce, 0x21, 0xa8, 0x26, 0xc3, 0x0f, 0xd5, 0x59, 0x4e, 0x49, 0x3c, 0x6c, 0x4f, 0x7d,
+    0x76, 0xf7, 0xa1, 0xba, 0xfe, 0x03, 0x7d, 0x70, 0x30, 0x0d, 0x7d, 0xaf, 0x27, 0x01, 0xcc, 0x89};
 // The private key for UPDATE_PUB_KEY_TEST is in Tools/test-updater.py
 const std::array<u8, 32> UPDATE_PUB_KEY_TEST = {
     0x0c, 0x5f, 0xdc, 0xd1, 0x15, 0x71, 0xfb, 0x86, 0x4f, 0x9e, 0x6d, 0xe6, 0x65, 0x39, 0x43, 0xe1,
@@ -204,7 +208,7 @@ void TodoList::Log() const
   }
 }
 
-static bool DownloadContent(const std::vector<TodoList::DownloadOp>& to_download,
+static bool DownloadContent(std::span<const TodoList::DownloadOp> to_download,
                             const std::string& content_base_url, const std::string& temp_path)
 {
   Common::HttpRequest req(std::chrono::seconds(30), ProgressCallback);
@@ -223,8 +227,8 @@ static bool DownloadContent(const std::vector<TodoList::DownloadOp>& to_download
     if (File::Exists(temp_path + DIR_SEP + hash_filename))
       continue;
 
-    UI::SetDescription("Downloading " + download.filename + "... (File " + std::to_string(i + 1) +
-                       " of " + std::to_string(to_download.size()) + ")");
+    UI::SetDescription(fmt::format("Downloading {}... (File {} of {})", download.filename, i + 1,
+                                   to_download.size()));
     UI::SetCurrentMarquee(false);
 
     // Add slashes where needed.
@@ -337,7 +341,7 @@ static bool BackupFile(const std::string& path)
   return true;
 }
 
-static bool DeleteObsoleteFiles(const std::vector<TodoList::DeleteOp>& to_delete,
+static bool DeleteObsoleteFiles(std::span<const TodoList::DeleteOp> to_delete,
                                 const std::string& install_base_path)
 {
   for (const auto& op : to_delete)
@@ -370,7 +374,7 @@ static bool DeleteObsoleteFiles(const std::vector<TodoList::DeleteOp>& to_delete
   return true;
 }
 
-static bool UpdateFiles(const std::vector<TodoList::UpdateOp>& to_update,
+static bool UpdateFiles(std::span<const TodoList::UpdateOp> to_update,
                         const std::string& install_base_path, const std::string& temp_path)
 {
 #ifdef _WIN32

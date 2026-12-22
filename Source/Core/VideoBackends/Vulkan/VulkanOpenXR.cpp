@@ -34,13 +34,16 @@
 #include "Core/Config/GraphicsSettings.h"
 #include "VideoBackends/Vulkan/CommandBufferManager.h"
 #include "VideoBackends/Vulkan/StateTracker.h"
+#include "VideoBackends/Vulkan/VKRecordingWorker.h"
 #include "VideoBackends/Vulkan/VKTexture.h"
 #include "VideoBackends/Vulkan/VulkanContext.h"
 #include "VideoCommon/AbstractGfx.h"
-#include "VideoCommon/TextureConfig.h"
-#include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/OnScreenDisplay.h"
+#include "VideoCommon/TextureConfig.h"
 #include "VideoCommon/VR/OpenXRManager.h"
+#include "VideoCommon/VR/VRStartFailure.h"
+#include "VideoCommon/VR/VRVideoRecorder.h"
+#include "VideoCommon/VideoConfig.h"
 
 #ifdef _WIN32
 #include <windows.h>  // for SEH __try/__except
@@ -803,7 +806,7 @@ XrCompositionLayerQuad* VulkanOpenXR::GetStopConfirmationLayer()
 
 bool VulkanOpenXR::WaitForPendingFrameFinalization(std::string_view reason)
 {
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(BAIJI_STEAMVR)
   if (m_async_frame_finalization_in_flight.load(std::memory_order_acquire) ||
       m_stereo_finalization_in_flight.load(std::memory_order_acquire))
   {
@@ -824,12 +827,14 @@ bool VulkanOpenXR::WaitForPendingFrameFinalization(std::string_view reason)
       INFO_LOG_FMT(VIDEO,
                    "OpenXR Vulkan: waited {} us for pending async final XR submit ({}).",
                    wait_us, reason.empty() ? "frame loop" : reason);
+#if defined(ANDROID)
       __android_log_print(ANDROID_LOG_INFO, "DolphinXR",
                           "OpenXR Vulkan: waited %llu us for pending async final XR submit (%.*s)",
                           static_cast<unsigned long long>(wait_us),
                           static_cast<int>(reason.empty() ? std::string_view{"frame loop"}.size() :
                                                             reason.size()),
                           reason.empty() ? "frame loop" : reason.data());
+#endif
       s_async_wait_log_count++;
     }
   }
@@ -852,16 +857,19 @@ void VulkanOpenXR::FinalizePendingXRFrame(PendingXRFrame frame, VkResult submit_
   bool success = true;
   XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 
+  // Release the images and publish their poses as one step under the graphics queue lock.
+  // Releasing flips the compositor's front image at once; the pacing thread takes the same
+  // lock before its last look at the published frame and holds it through xrEndFrame, so it
+  // can never submit these new images with the previous frame's pose (ATW would warp them
+  // backwards and an older frame would flash).
+  std::unique_lock<std::mutex> queue_lock = AcquireGraphicsQueueLock();
+
   const auto release_swapchain = [&](XrSwapchain swapchain, std::string_view name) {
     if (swapchain == XR_NULL_HANDLE)
       return;
 
     const uint64_t release_start_us = Common::Timer::NowUs();
-    XrResult result = XR_SUCCESS;
-    {
-      auto queue_lock = AcquireGraphicsQueueLock();
-      result = xrReleaseSwapchainImage(swapchain, &release_info);
-    }
+    const XrResult result = xrReleaseSwapchainImage(swapchain, &release_info);
     const uint64_t release_us = ElapsedUs(release_start_us, Common::Timer::NowUs());
     release_total_us += release_us;
     if (XR_FAILED(result))
@@ -906,14 +914,27 @@ void VulkanOpenXR::FinalizePendingXRFrame(PendingXRFrame frame, VkResult submit_
   }
   else
   {
+    // No pacing thread to race with; xrEndFrame takes the queue lock itself.
+    if (queue_lock.owns_lock())
+      queue_lock.unlock();
+
     XrCompositionLayerProjection projection_layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     projection_layer.layerFlags = frame.layer_flags;
     projection_layer.space = frame.space;
     projection_layer.viewCount = static_cast<uint32_t>(frame.projection_views.size());
     projection_layer.views = frame.projection_views.data();
 
-    const std::vector<XrCompositionLayerBaseHeader*> layers = {
-        reinterpret_cast<XrCompositionLayerBaseHeader*>(&projection_layer)};
+    // Frames rendered before the first LocateViews carry unseeded (all-zero orientation)
+    // poses, which the runtime rejects; end such a frame without layers (PublishFrame applies
+    // the same rule on the pacing path).
+    const auto valid_orientation = [](const XrQuaternionf& q) {
+      return q.x != 0.0f || q.y != 0.0f || q.z != 0.0f || q.w != 0.0f;
+    };
+    const bool has_projection = valid_orientation(frame.projection_views[0].pose.orientation) &&
+                                valid_orientation(frame.projection_views[1].pose.orientation);
+    std::vector<XrCompositionLayerBaseHeader*> layers;
+    if (has_projection)
+      layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&projection_layer));
 
     if (!VR::g_openxr->EndFrameDetached(frame.display_time, frame.environment_blend_mode,
                                         frame.should_render, layers))
@@ -921,6 +942,8 @@ void VulkanOpenXR::FinalizePendingXRFrame(PendingXRFrame frame, VkResult submit_
       success = false;
     }
   }
+  if (queue_lock.owns_lock())
+    queue_lock.unlock();
   end_frame_us = ElapsedUs(end_frame_start_us, Common::Timer::NowUs());
 
   if (!success)
@@ -950,6 +973,52 @@ void VulkanOpenXR::FinalizePendingXRFrame(PendingXRFrame frame, VkResult submit_
   }
 
   m_async_frame_finalization_in_flight.store(false, std::memory_order_release);
+}
+
+// Reads one of the runtime's required Vulkan extension lists (xrGetVulkanInstanceExtensionsKHR or
+// xrGetVulkanDeviceExtensionsKHR, which share a signature). False when the runtime does not answer:
+// a device created without the extensions it requires crashes xrCreateSession.
+static bool QueryRuntimeVulkanExtensions(XrInstance instance, XrSystemId system,
+                                         const char* function_name, std::vector<std::string>* out)
+{
+  out->clear();
+  PFN_xrGetVulkanInstanceExtensionsKHR query = nullptr;
+  XrResult result =
+      xrGetInstanceProcAddr(instance, function_name, reinterpret_cast<PFN_xrVoidFunction*>(&query));
+  if (XR_FAILED(result) || !query)
+  {
+    ERROR_LOG_FMT(VIDEO, "OpenXR: Could not load {} ({}).", function_name,
+                  static_cast<int>(result));
+    return false;
+  }
+
+  uint32_t length = 0;
+  result = query(instance, system, 0, &length, nullptr);
+  if (XR_FAILED(result))
+  {
+    ERROR_LOG_FMT(VIDEO, "OpenXR: {} failed ({}).", function_name, static_cast<int>(result));
+    return false;
+  }
+  if (length == 0)
+    return true;
+
+  std::string list(length, '\0');
+  result = query(instance, system, length, &length, list.data());
+  if (XR_FAILED(result))
+  {
+    ERROR_LOG_FMT(VIDEO, "OpenXR: {} failed ({}).", function_name, static_cast<int>(result));
+    return false;
+  }
+  // The count includes the terminator.
+  if (const size_t end = list.find('\0'); end != std::string::npos)
+    list.resize(end);
+
+  INFO_LOG_FMT(VIDEO, "OpenXR: {}: {}", function_name, list);
+  std::istringstream stream(list);
+  std::string extension;
+  while (stream >> extension)
+    out->push_back(extension);
+  return true;
 }
 
 // static
@@ -1030,45 +1099,16 @@ bool VulkanOpenXR::PreQueryVulkanExtensions(VulkanExtensionRequirements& out)
     }
   }
 
-  // Query required Vulkan instance extensions.
-  PFN_xrGetVulkanInstanceExtensionsKHR pfnGetInstanceExts = nullptr;
-  xrGetInstanceProcAddr(xr_instance, "xrGetVulkanInstanceExtensionsKHR",
-                        reinterpret_cast<PFN_xrVoidFunction*>(&pfnGetInstanceExts));
-  if (pfnGetInstanceExts)
+  // The Vulkan instance and device must be created with the extensions the runtime requires.
+  // Without the lists, VR stays off rather than binding a session to a device that lacks them; mgr,
+  // still local, destroys the XrInstance.
+  if (!QueryRuntimeVulkanExtensions(xr_instance, xr_system, "xrGetVulkanInstanceExtensionsKHR",
+                                    &out.instance_extensions) ||
+      !QueryRuntimeVulkanExtensions(xr_instance, xr_system, "xrGetVulkanDeviceExtensionsKHR",
+                                    &out.device_extensions))
   {
-    uint32_t ext_len = 0;
-    pfnGetInstanceExts(xr_instance, xr_system, 0, &ext_len, nullptr);
-    if (ext_len > 0)
-    {
-      std::string ext_str(ext_len, '\0');
-      pfnGetInstanceExts(xr_instance, xr_system, ext_len, &ext_len, ext_str.data());
-      INFO_LOG_FMT(VIDEO, "OpenXR: Required Vulkan instance extensions: {}", ext_str);
-      // Parse space-separated extension list.
-      std::istringstream iss(ext_str);
-      std::string ext;
-      while (iss >> ext)
-        out.instance_extensions.push_back(ext);
-    }
-  }
-
-  // Query required Vulkan device extensions.
-  PFN_xrGetVulkanDeviceExtensionsKHR pfnGetDeviceExts = nullptr;
-  xrGetInstanceProcAddr(xr_instance, "xrGetVulkanDeviceExtensionsKHR",
-                        reinterpret_cast<PFN_xrVoidFunction*>(&pfnGetDeviceExts));
-  if (pfnGetDeviceExts)
-  {
-    uint32_t ext_len = 0;
-    pfnGetDeviceExts(xr_instance, xr_system, 0, &ext_len, nullptr);
-    if (ext_len > 0)
-    {
-      std::string ext_str(ext_len, '\0');
-      pfnGetDeviceExts(xr_instance, xr_system, ext_len, &ext_len, ext_str.data());
-      INFO_LOG_FMT(VIDEO, "OpenXR: Required Vulkan device extensions: {}", ext_str);
-      std::istringstream iss(ext_str);
-      std::string ext;
-      while (iss >> ext)
-        out.device_extensions.push_back(ext);
-    }
+    out = {};
+    return false;
   }
 
   // Keep the OpenXRManager alive — Initialize() will reuse it.
@@ -1083,41 +1123,25 @@ bool VulkanOpenXR::Initialize()
 {
   INFO_LOG_FMT(VIDEO, "OpenXR Vulkan: Starting initialization...");
 
-  // If PreQueryVulkanExtensions() was called, VR::g_openxr already exists.
+  // The XrInstance comes from PreQueryVulkanExtensions(), which ran before the Vulkan device was
+  // created so that the device has the runtime's extensions. Without it, the device lacks them and
+  // xrCreateSession would crash: VR stays off.
   if (!VR::g_openxr)
   {
-    auto mgr = std::make_unique<VR::OpenXRManager>();
-
-    std::vector<const char*> extensions = {XR_KHR_VULKAN_ENABLE_EXTENSION_NAME};
-    AppendOptionalOpenXRExtensions(&extensions);
-#if defined(ANDROID)
-    extensions.push_back(XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME);
-    AppendOptionalAndroidOpenXRExtensions(&extensions);
-#endif
-    if (VR::OpenXRManager::IsRuntimeExtensionSupported(
-            XR_KHR_VULKAN_SWAPCHAIN_FORMAT_LIST_EXTENSION_NAME))
-    {
-      extensions.push_back(XR_KHR_VULKAN_SWAPCHAIN_FORMAT_LIST_EXTENSION_NAME);
-    }
-    const auto controller_exts = VR::OpenXRManager::GetAvailableControllerExtensions();
-    extensions.insert(extensions.end(), controller_exts.begin(), controller_exts.end());
-    if (!mgr->CreateInstance(extensions))
-      return false;
-
-    if (!mgr->InitializeSystem())
-      return false;
-
-    if (!mgr->EnumerateViewConfigurations())
-      return false;
-
-    VR::g_openxr = std::move(mgr);
+    ERROR_LOG_FMT(VIDEO, "OpenXR Vulkan: No OpenXR instance from the extension pre-query — "
+                         "disabling VR.");
+    return false;
   }
 
 #if defined(_WIN32) || defined(ANDROID)
   // Windows desktop and Quest standalone: keep coverage only when the OpenXR runtime
-  // can actually composite it (XR_FB_passthrough or an ALPHA_BLEND environment).
+  // can actually composite it (XR_FB_passthrough or an ALPHA_BLEND environment). The flat
+  // screen's passthrough has its own setting and needs no coverage. PassthroughWithoutRuntime
+  // keeps it for testing: the projection layer stays opaque (GetProjectionLayerExtraFlags and
+  // GetActiveBlendMode check the runtime), only the agent's alpha screenshots read it.
   g_backend_info.bSupportsVRPassthroughCoverage &=
-      VR::g_openxr->SupportsPassthrough();
+      VR::g_openxr->SupportsPassthrough() ||
+      Config::Get(Config::GFX_VR_PASSTHROUGH_WITHOUT_RUNTIME);
   if (g_ActiveConfig.vr_passthrough && !g_ActiveConfig.vr_stereo_screen &&
       !g_backend_info.bSupportsVRPassthroughCoverage)
   {
@@ -1131,11 +1155,13 @@ bool VulkanOpenXR::Initialize()
   g_backend_info.bSupportsVRPassthroughCoverage = false;
 #endif
 
+  // A failure below tears down with Shutdown(), which destroys the swapchains already made before
+  // the session and instance they belong to.
   INFO_LOG_FMT(VIDEO, "OpenXR Vulkan: Creating session...");
   if (!CreateSessionVulkan())
   {
     ERROR_LOG_FMT(VIDEO, "OpenXR Vulkan: Session creation failed — disabling VR.");
-    VR::g_openxr.reset();
+    Shutdown();
     return false;
   }
 
@@ -1143,7 +1169,7 @@ bool VulkanOpenXR::Initialize()
   if (!VR::g_openxr->CreateReferenceSpace())
   {
     ERROR_LOG_FMT(VIDEO, "OpenXR Vulkan: Reference space creation failed — disabling VR.");
-    VR::g_openxr.reset();
+    Shutdown();
     return false;
   }
 
@@ -1151,7 +1177,7 @@ bool VulkanOpenXR::Initialize()
   if (!CreateSwapchains())
   {
     ERROR_LOG_FMT(VIDEO, "OpenXR Vulkan: Swapchain creation failed — disabling VR.");
-    VR::g_openxr.reset();
+    Shutdown();
     return false;
   }
 
@@ -1165,6 +1191,12 @@ bool VulkanOpenXR::Initialize()
 void VulkanOpenXR::Shutdown()
 {
   WaitForPendingFrameFinalization("during shutdown");
+
+  // A recording in progress is finished (its file stays playable) before the device goes away.
+  VR::VideoRecorder::Get().StopForShutdown();
+#if defined(ANDROID)
+  StopVideoCapture();
+#endif
 
   // Clear swapchain pointer before destroying swapchains so no dangling use occurs.
   if (VR::g_openxr)
@@ -1278,7 +1310,13 @@ bool VulkanOpenXR::CreateSessionVulkan()
   if (xr_physical_device != VK_NULL_HANDLE &&
       xr_physical_device != g_vulkan_context->GetPhysicalDevice())
   {
-    ERROR_LOG_FMT(VIDEO, "OpenXR: Active VkPhysicalDevice differs from the runtime selection.");
+    VkPhysicalDeviceProperties headset_properties{};
+    vkGetPhysicalDeviceProperties(xr_physical_device, &headset_properties);
+    const std::string_view dolphin_gpu = g_vulkan_context->GetDeviceInfo().deviceName;
+    ERROR_LOG_FMT(VIDEO,
+                  "OpenXR: Active VkPhysicalDevice '{}' differs from the runtime selection '{}'.",
+                  dolphin_gpu, headset_properties.deviceName);
+    VR::SetAdapterMismatchFailure(headset_properties.deviceName, dolphin_gpu);
     return false;
   }
   INFO_LOG_FMT(VIDEO, "OpenXR: VkPhysicalDevice matches runtime expectation.");
@@ -1309,6 +1347,8 @@ bool VulkanOpenXR::CreateSessionVulkan()
   if (XR_FAILED(result))
   {
     ERROR_LOG_FMT(VIDEO, "OpenXR: xrCreateSession failed ({}).", static_cast<int>(result));
+    VR::SetSessionRefusedFailure(VR::g_openxr->GetRuntimeName(), "Vulkan",
+                                 static_cast<int>(result));
     return false;
   }
 
@@ -1331,6 +1371,7 @@ bool VulkanOpenXR::PrepareFoveationImages(
     const std::vector<XrSwapchainImageFoveationVulkanFB>& fdm_images,
     std::vector<VkImageView>* out_views)
 {
+  DrainRecordingWorkerForDirectAccess();
   out_views->clear();
   out_views->reserve(fdm_images.size());
 
@@ -1397,7 +1438,27 @@ bool VulkanOpenXR::CreateSwapchains()
   int64_t swapchain_format = 0;
   if (!SelectSwapchainFormat(VR::g_openxr->GetSession(), &swapchain_format))
     return false;
+  m_swapchain_format = swapchain_format;
 
+  if (!CreateSwapchainSet(swapchain_format))
+  {
+    DestroySwapchains();
+    return false;
+  }
+
+  m_stop_confirmation_overlay = std::make_unique<VulkanOpenXRConfirmationOverlay>(*this);
+  if (!m_stop_confirmation_overlay->Initialize(static_cast<VkFormat>(swapchain_format)))
+  {
+    WARN_LOG_FMT(VIDEO, "OpenXR: Stop-confirmation quad initialization failed; VR stop prompts "
+                        "will use the desktop dialog.");
+    m_stop_confirmation_overlay.reset();
+  }
+
+  return true;
+}
+
+bool VulkanOpenXR::CreateSwapchainSet(int64_t swapchain_format)
+{
   m_use_layered_swapchain = false;
   m_frame_uses_layered_swapchain = false;
   m_foveated = false;
@@ -1436,21 +1497,98 @@ bool VulkanOpenXR::CreateSwapchains()
   }
 #endif
 
-  if (!CreateEyeSwapchains(swapchain_format))
+  return CreateEyeSwapchains(swapchain_format);
+}
+
+bool VulkanOpenXR::RecreateEyeSwapchains(u64 retiring_generation)
+{
+  DrainRecordingWorkerForDirectAccess();
+  // A StereoScreen pair keeps its images acquired until the submit worker has released them.
+  if (!WaitForPendingFrameFinalization("before recreating the eye swapchains"))
+    return false;
+  if (m_image_acquired[0] || m_image_acquired[1] || m_layered_image_acquired)
   {
-    DestroySwapchains();
+    WARN_LOG_FMT(VIDEO, "OpenXR: eye images are acquired; not recreating the eye swapchains.");
     return false;
   }
 
-  m_stop_confirmation_overlay = std::make_unique<VulkanOpenXRConfirmationOverlay>(*this);
-  if (!m_stop_confirmation_overlay->Initialize(static_cast<VkFormat>(swapchain_format)))
+  // Work recorded so far may reference the old images: submit it and remember its fence, so
+  // the old image views outlive it.
+  StateTracker::GetInstance()->EndRenderPass();
+  const u64 fence_counter = g_command_buffer_mgr->GetCurrentFenceCounter();
+  g_command_buffer_mgr->SubmitCommandBuffer(false, false);
+  StateTracker::GetInstance()->InvalidateCachedState();
+
+  RetiredSwapchains retired;
+  retired.generation = retiring_generation;
+  retired.fence_counter = fence_counter;
+  retired.eyes = std::move(m_eye_swapchains);
+  retired.layered = std::move(m_layered_swapchain);
+  m_eye_swapchains = {};
+  m_layered_swapchain = {};
+  const bool old_use_layered = m_use_layered_swapchain;
+  const bool old_foveated = m_foveated;
+
+  bool created = false;
   {
-    WARN_LOG_FMT(VIDEO, "OpenXR: Stop-confirmation quad initialization failed; VR stop prompts "
-                        "will use the desktop dialog.");
-    m_stop_confirmation_overlay.reset();
+    // The runtime may use our graphics queue while creating swapchain images.
+    auto queue_lock = AcquireGraphicsQueueLock();
+    created = CreateSwapchainSet(m_swapchain_format);
+  }
+  if (!created)
+  {
+    // Nothing referenced the partially created set yet; drop it and keep the old swapchains.
+    RetiredSwapchains partial;
+    partial.eyes = std::move(m_eye_swapchains);
+    partial.layered = std::move(m_layered_swapchain);
+    DestroyRetiredSwapchains(partial);
+    m_eye_swapchains = std::move(retired.eyes);
+    m_layered_swapchain = std::move(retired.layered);
+    m_use_layered_swapchain = old_use_layered;
+    m_frame_uses_layered_swapchain = false;
+    m_foveated = old_foveated;
+    return false;
   }
 
+  m_retired_swapchains.push_back(std::move(retired));
   return true;
+}
+
+void VulkanOpenXR::DestroyRetiredSwapchains(RetiredSwapchains& retired)
+{
+  DestroySwapchainVulkanObjects(retired.layered);
+  for (auto& eye : retired.eyes)
+    DestroySwapchainVulkanObjects(eye);
+
+  auto queue_lock = AcquireGraphicsQueueLock();
+  if (retired.layered.swapchain != XR_NULL_HANDLE)
+  {
+    xrDestroySwapchain(retired.layered.swapchain);
+    retired.layered.swapchain = XR_NULL_HANDLE;
+  }
+  for (auto& eye : retired.eyes)
+  {
+    if (eye.swapchain != XR_NULL_HANDLE)
+    {
+      xrDestroySwapchain(eye.swapchain);
+      eye.swapchain = XR_NULL_HANDLE;
+    }
+  }
+}
+
+void VulkanOpenXR::CollectRetiredSwapchains(bool force)
+{
+  std::erase_if(m_retired_swapchains, [&](RetiredSwapchains& retired) {
+    if (!force && (!VR::g_openxr || !VR::g_openxr->IsSwapchainGenerationRetired(retired.generation) ||
+                   !g_command_buffer_mgr->PollFenceCounter(retired.fence_counter)))
+    {
+      return false;
+    }
+    DestroyRetiredSwapchains(retired);
+    INFO_LOG_FMT(VIDEO, "OpenXR: destroyed the eye swapchains of generation {}.",
+                 retired.generation);
+    return true;
+  });
 }
 
 bool VulkanOpenXR::CreateLayeredSwapchain(int64_t swapchain_format)
@@ -1621,141 +1759,213 @@ bool VulkanOpenXR::CreateEyeSwapchains(int64_t swapchain_format)
   ASSERT(VR::g_openxr != nullptr);
 
   const auto& view_cfgs = VR::g_openxr->GetViewConfigViews();
-  const AbstractTextureFormat abstract_format =
-      VkFormatToAbstractFormat(static_cast<VkFormat>(swapchain_format));
-
   for (uint32_t eye = 0; eye < 2; ++eye)
   {
-    auto& sc = m_eye_swapchains[eye];
-    sc.width = view_cfgs[eye].recommendedImageRectWidth;
-    sc.height = view_cfgs[eye].recommendedImageRectHeight;
-
-    // Format must come from xrEnumerateSwapchainFormats.
-    XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-    info.arraySize = 1;
-    info.format = swapchain_format;
-    info.width = sc.width;
-    info.height = sc.height;
-    info.mipCount = 1;
-    info.faceCount = 1;
-    info.sampleCount = 1;
-    info.usageFlags =
-        XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-
-    const VkFormat vk_sc_format = static_cast<VkFormat>(swapchain_format);
-    const VkFormat vk_view_format = VKTexture::GetLinearFormat(vk_sc_format);
-    const std::array<VkFormat, 2> view_formats = {vk_sc_format, vk_view_format};
-    XrVulkanSwapchainFormatListCreateInfoKHR format_list{
-        XR_TYPE_VULKAN_SWAPCHAIN_FORMAT_LIST_CREATE_INFO_KHR};
-    if (vk_view_format != vk_sc_format)
+    bool foveated = false;
+    if (!CreateColorSwapchain(swapchain_format, view_cfgs[eye].recommendedImageRectWidth,
+                              view_cfgs[eye].recommendedImageRectHeight, ShouldUseFoveation(),
+                              eye == 0 ? "left eye" : "right eye", &m_eye_swapchains[eye],
+                              &foveated))
     {
-      info.usageFlags |= XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
-
-      if (VR::g_openxr->IsExtensionEnabled(XR_KHR_VULKAN_SWAPCHAIN_FORMAT_LIST_EXTENSION_NAME))
-      {
-        format_list.viewFormatCount = static_cast<uint32_t>(view_formats.size());
-        format_list.viewFormats = view_formats.data();
-        info.next = &format_list;
-      }
-    }
-
-    // Fixed foveated rendering: ask the runtime to allocate fragment density maps.
-    XrSwapchainCreateInfoFoveationFB foveation_info{XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB};
-    bool foveated = ShouldUseFoveation();
-    if (foveated)
-    {
-      foveation_info.flags = XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB;
-      // XrSwapchainCreateInfoFoveationFB::next is (non-const) void*.
-      foveation_info.next = const_cast<void*>(info.next);
-      info.next = &foveation_info;
-    }
-
-    XrResult result = xrCreateSwapchain(VR::g_openxr->GetSession(), &info, &sc.swapchain);
-    if (XR_FAILED(result) && foveated)
-    {
-      WARN_LOG_FMT(VIDEO,
-                   "OpenXR: Foveated swapchain creation failed for eye {} ({}); retrying "
-                   "without foveation.",
-                   eye, static_cast<int>(result));
-      info.next = foveation_info.next;
-      foveated = false;
-      result = xrCreateSwapchain(VR::g_openxr->GetSession(), &info, &sc.swapchain);
-    }
-    if (XR_FAILED(result))
-    {
-      ERROR_LOG_FMT(VIDEO, "OpenXR: xrCreateSwapchain failed for eye {} ({}).", eye,
-                    static_cast<int>(result));
       return false;
     }
-
-    // Enumerate the Vulkan images backing this swapchain.
-    uint32_t image_count = 0;
-    xrEnumerateSwapchainImages(sc.swapchain, 0, &image_count, nullptr);
-
-    std::vector<XrSwapchainImageVulkanKHR> images(image_count,
-                                                   {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
-    std::vector<XrSwapchainImageFoveationVulkanFB> fdm_images;
-    if (foveated)
-    {
-      fdm_images.resize(image_count, {XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB});
-      for (uint32_t i = 0; i < image_count; ++i)
-        images[i].next = &fdm_images[i];
-    }
-    xrEnumerateSwapchainImages(sc.swapchain, image_count, &image_count,
-                               reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
-
-    if (foveated && !PrepareFoveationImages(fdm_images, &sc.fdm_views))
-    {
-      WARN_LOG_FMT(VIDEO, "OpenXR: Eye {} swapchain continues without foveation.", eye);
-      foveated = false;
-    }
-
-    sc.textures.resize(image_count);
-    sc.framebuffers.resize(image_count);
-
-    for (uint32_t i = 0; i < image_count; ++i)
-    {
-      // Build a TextureConfig matching the swapchain image properties.
-      TextureConfig tex_config(sc.width, sc.height, /*levels=*/1, /*layers=*/1, /*samples=*/1,
-                               abstract_format, AbstractTextureFlag_RenderTarget,
-                               AbstractTextureType::Texture_2D);
-
-      // Adopt the runtime-owned VkImage. For sRGB swapchains, use a UNORM view alias so
-      // BlitFromTexture writes raw sRGB-encoded bytes without a second sRGB encode.
-      sc.textures[i] =
-          VKTexture::CreateAdopted(tex_config, images[i].image, VK_IMAGE_VIEW_TYPE_2D,
-                                   VK_IMAGE_LAYOUT_UNDEFINED, vk_view_format);
-      if (!sc.textures[i])
-      {
-        ERROR_LOG_FMT(VIDEO, "OpenXR: VKTexture::CreateAdopted failed for eye {}, image {}.", eye,
-                      i);
-        return false;
-      }
-
-      sc.framebuffers[i] = VKFramebuffer::Create(sc.textures[i].get(), nullptr, {},
-                                                 foveated ? sc.fdm_views[i] : VK_NULL_HANDLE);
-      if (!sc.framebuffers[i])
-      {
-        ERROR_LOG_FMT(VIDEO, "OpenXR: VKFramebuffer::Create failed for eye {}, image {}.", eye, i);
-        return false;
-      }
-    }
-
-    if (foveated)
-    {
-      VR::g_openxr->ApplyFoveationToSwapchain(sc.swapchain);
-      m_foveated = true;
-    }
-
-    INFO_LOG_FMT(VIDEO, "OpenXR: Eye {} swapchain ready: {}x{}, {} images{}.", eye, sc.width,
-                 sc.height, image_count, foveated ? ", foveated" : "");
+    m_foveated |= foveated;
   }
 
   return true;
 }
 
+bool VulkanOpenXR::CreateColorSwapchain(int64_t swapchain_format, uint32_t width, uint32_t height,
+                                        bool foveate, const char* name, XRVkEyeSwapchain* sc,
+                                        bool* out_foveated)
+{
+  const AbstractTextureFormat abstract_format =
+      VkFormatToAbstractFormat(static_cast<VkFormat>(swapchain_format));
+  sc->width = width;
+  sc->height = height;
+  *out_foveated = false;
+
+  // Format must come from xrEnumerateSwapchainFormats.
+  XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  info.arraySize = 1;
+  info.format = swapchain_format;
+  info.width = width;
+  info.height = height;
+  info.mipCount = 1;
+  info.faceCount = 1;
+  info.sampleCount = 1;
+  info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+
+  const VkFormat vk_sc_format = static_cast<VkFormat>(swapchain_format);
+  const VkFormat vk_view_format = VKTexture::GetLinearFormat(vk_sc_format);
+  const std::array<VkFormat, 2> view_formats = {vk_sc_format, vk_view_format};
+  XrVulkanSwapchainFormatListCreateInfoKHR format_list{
+      XR_TYPE_VULKAN_SWAPCHAIN_FORMAT_LIST_CREATE_INFO_KHR};
+  if (vk_view_format != vk_sc_format)
+  {
+    info.usageFlags |= XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
+
+    if (VR::g_openxr->IsExtensionEnabled(XR_KHR_VULKAN_SWAPCHAIN_FORMAT_LIST_EXTENSION_NAME))
+    {
+      format_list.viewFormatCount = static_cast<uint32_t>(view_formats.size());
+      format_list.viewFormats = view_formats.data();
+      info.next = &format_list;
+    }
+  }
+
+  // Fixed foveated rendering: ask the runtime to allocate fragment density maps.
+  XrSwapchainCreateInfoFoveationFB foveation_info{XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB};
+  bool foveated = foveate;
+  if (foveated)
+  {
+    foveation_info.flags = XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB;
+    // XrSwapchainCreateInfoFoveationFB::next is (non-const) void*.
+    foveation_info.next = const_cast<void*>(info.next);
+    info.next = &foveation_info;
+  }
+
+  XrResult result = xrCreateSwapchain(VR::g_openxr->GetSession(), &info, &sc->swapchain);
+  if (XR_FAILED(result) && foveated)
+  {
+    WARN_LOG_FMT(VIDEO,
+                 "OpenXR: Foveated swapchain creation failed for {} ({}); retrying "
+                 "without foveation.",
+                 name, static_cast<int>(result));
+    info.next = foveation_info.next;
+    foveated = false;
+    result = xrCreateSwapchain(VR::g_openxr->GetSession(), &info, &sc->swapchain);
+  }
+  if (XR_FAILED(result))
+  {
+    ERROR_LOG_FMT(VIDEO, "OpenXR: xrCreateSwapchain failed for {} ({}).", name,
+                  static_cast<int>(result));
+    return false;
+  }
+
+  // Enumerate the Vulkan images backing this swapchain.
+  uint32_t image_count = 0;
+  xrEnumerateSwapchainImages(sc->swapchain, 0, &image_count, nullptr);
+
+  std::vector<XrSwapchainImageVulkanKHR> images(image_count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR});
+  std::vector<XrSwapchainImageFoveationVulkanFB> fdm_images;
+  if (foveated)
+  {
+    fdm_images.resize(image_count, {XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB});
+    for (uint32_t i = 0; i < image_count; ++i)
+      images[i].next = &fdm_images[i];
+  }
+  xrEnumerateSwapchainImages(sc->swapchain, image_count, &image_count,
+                             reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
+
+  if (foveated && !PrepareFoveationImages(fdm_images, &sc->fdm_views))
+  {
+    WARN_LOG_FMT(VIDEO, "OpenXR: {} swapchain continues without foveation.", name);
+    foveated = false;
+  }
+
+  sc->textures.resize(image_count);
+  sc->framebuffers.resize(image_count);
+
+  for (uint32_t i = 0; i < image_count; ++i)
+  {
+    // Build a TextureConfig matching the swapchain image properties.
+    TextureConfig tex_config(width, height, /*levels=*/1, /*layers=*/1, /*samples=*/1,
+                             abstract_format, AbstractTextureFlag_RenderTarget,
+                             AbstractTextureType::Texture_2D);
+
+    // Adopt the runtime-owned VkImage. For sRGB swapchains, use a UNORM view alias so
+    // BlitFromTexture writes raw sRGB-encoded bytes without a second sRGB encode.
+    sc->textures[i] = VKTexture::CreateAdopted(tex_config, images[i].image, VK_IMAGE_VIEW_TYPE_2D,
+                                               VK_IMAGE_LAYOUT_UNDEFINED, vk_view_format);
+    if (!sc->textures[i])
+    {
+      ERROR_LOG_FMT(VIDEO, "OpenXR: VKTexture::CreateAdopted failed for {}, image {}.", name, i);
+      return false;
+    }
+
+    sc->framebuffers[i] = VKFramebuffer::Create(sc->textures[i].get(), nullptr, {},
+                                                foveated ? sc->fdm_views[i] : VK_NULL_HANDLE);
+    if (!sc->framebuffers[i])
+    {
+      ERROR_LOG_FMT(VIDEO, "OpenXR: VKFramebuffer::Create failed for {}, image {}.", name, i);
+      return false;
+    }
+  }
+
+  if (foveated)
+    VR::g_openxr->ApplyFoveationToSwapchain(sc->swapchain);
+  *out_foveated = foveated;
+
+  INFO_LOG_FMT(VIDEO, "OpenXR: {} swapchain ready: {}x{}, {} images{}.", name, sc->width,
+               sc->height, image_count, foveated ? ", foveated" : "");
+  return true;
+}
+
+bool VulkanOpenXR::CreateMenuSwapchain(uint32_t width, uint32_t height)
+{
+  if (m_menu_swapchain.swapchain != XR_NULL_HANDLE)
+    return true;
+
+  bool foveated = false;
+  bool created = false;
+  {
+    // The runtime may use our graphics queue while creating swapchain images.
+    auto queue_lock = AcquireGraphicsQueueLock();
+    created = CreateColorSwapchain(m_swapchain_format, width, height, false, "VR menu",
+                                   &m_menu_swapchain, &foveated);
+  }
+  if (created)
+    return true;
+
+  // Nothing was rendered with a partially created set: drop it right away.
+  DestroySwapchainVulkanObjects(m_menu_swapchain);
+  if (m_menu_swapchain.swapchain != XR_NULL_HANDLE)
+  {
+    auto queue_lock = AcquireGraphicsQueueLock();
+    xrDestroySwapchain(m_menu_swapchain.swapchain);
+    m_menu_swapchain.swapchain = XR_NULL_HANDLE;
+  }
+  return false;
+}
+
+AbstractFramebuffer* VulkanOpenXR::AcquireMenuFramebuffer()
+{
+  if (!AcquireExtraSwapchainImage(m_menu_swapchain.swapchain, &m_menu_image_index, "VR menu"))
+    return nullptr;
+  m_menu_image_acquired = true;
+  // The menu is cleared on bind, so the image's previous contents and layout don't matter.
+  m_menu_swapchain.textures[m_menu_image_index]->OverrideImageLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+  return m_menu_swapchain.framebuffers[m_menu_image_index].get();
+}
+
+bool VulkanOpenXR::ReleaseMenuTexture()
+{
+  DrainRecordingWorkerForDirectAccess();
+  if (!m_menu_image_acquired)
+    return false;
+  m_menu_image_acquired = false;
+
+  // The spec only requires the menu draws to be submitted before the release. Submit them now
+  // on this thread rather than deferring to the frame's eye submit: the menu also redraws on
+  // presents that publish no eye images, and on Android the eye release is asynchronous. Keep
+  // the PC fallback drain for runtimes that need it (see ReleaseEyeTexture).
+  StateTracker::GetInstance()->EndRenderPass();
+#if defined(ANDROID)
+  constexpr bool wait_for_completion = false;
+#else
+  const bool wait_for_completion = !g_vulkan_context->SupportsTimelineSemaphores() &&
+                                   VR::g_openxr && VR::g_openxr->IsQuestOrVirtualDesktopRuntime();
+#endif
+  g_command_buffer_mgr->SubmitCommandBuffer(false, wait_for_completion);
+  StateTracker::GetInstance()->InvalidateCachedState();
+
+  return ReleaseExtraSwapchainImage(m_menu_swapchain.swapchain, "VR menu");
+}
+
 void VulkanOpenXR::DestroySwapchains()
 {
+  // WaitForGPUIdle drains too, but not on the device-lost path below.
+  DrainRecordingWorkerForDirectAccess();
   // Finish and submit the current command buffer as well as waiting for queued GPU work. A plain
   // vkDeviceWaitIdle does not make it safe to destroy objects referenced by an unsubmitted buffer.
   // Do not submit again after VK_ERROR_DEVICE_LOST; the command buffer manager has already queued
@@ -1764,6 +1974,12 @@ void VulkanOpenXR::DestroySwapchains()
     g_gfx->WaitForGPUIdle();
   else if (g_vulkan_context && (!g_command_buffer_mgr || !g_command_buffer_mgr->IsDeviceLost()))
     vkDeviceWaitIdle(g_vulkan_context->GetDevice());
+
+  if (m_menu_image_acquired)
+  {
+    ReleaseExtraSwapchainImage(m_menu_swapchain.swapchain, "VR menu");
+    m_menu_image_acquired = false;
+  }
 
   if (m_layered_image_acquired && m_layered_swapchain.swapchain != XR_NULL_HANDLE)
   {
@@ -1813,6 +2029,19 @@ void VulkanOpenXR::DestroySwapchains()
 
   // Stop the compositor's references before destroying the prompt's runtime-owned images.
   m_stop_confirmation_overlay.reset();
+  CollectRetiredSwapchains(true);
+
+  DestroySwapchainVulkanObjects(m_menu_swapchain);
+  if (m_menu_swapchain.swapchain != XR_NULL_HANDLE)
+  {
+    const XrResult destroy_result = xrDestroySwapchain(m_menu_swapchain.swapchain);
+    if (XR_FAILED(destroy_result))
+    {
+      WARN_LOG_FMT(VIDEO, "OpenXR: xrDestroySwapchain failed for VR menu ({}).",
+                   static_cast<int>(destroy_result));
+    }
+    m_menu_swapchain.swapchain = XR_NULL_HANDLE;
+  }
 
   DestroySwapchainVulkanObjects(m_layered_swapchain);
 
@@ -1869,6 +2098,12 @@ AbstractFramebuffer* VulkanOpenXR::AcquireEyeFramebuffer(uint32_t eye_index)
   });
   auto& sc = m_eye_swapchains[eye_index];
   m_frame_uses_layered_swapchain = false;
+
+  // Android releases the previous frame's images on the submit worker. Let that finish (and
+  // report a failure here, on the video thread) before acquiring the next image; the pacing
+  // thread no longer waits for it in xrBeginFrame.
+  if (!WaitForPendingFrameFinalization("before acquiring an eye image"))
+    return nullptr;
 
   XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
   XrResult acquire_result = XR_SUCCESS;
@@ -1935,6 +2170,13 @@ AbstractFramebuffer* VulkanOpenXR::AcquireLayeredFramebuffer()
   if (!m_use_layered_swapchain || sc.swapchain == XR_NULL_HANDLE)
     return nullptr;
 
+  // See AcquireEyeFramebuffer.
+  if (!WaitForPendingFrameFinalization("before acquiring the layered image"))
+  {
+    m_frame_uses_layered_swapchain = false;
+    return nullptr;
+  }
+
   XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
   XrResult acquire_result = XR_SUCCESS;
   {
@@ -1994,12 +2236,13 @@ AbstractFramebuffer* VulkanOpenXR::AcquireLayeredFramebuffer()
 
 void VulkanOpenXR::ReleaseEyeTexture(uint32_t eye_index)
 {
+  DrainRecordingWorkerForDirectAccess();
   ASSERT(eye_index < 2);
   if (!m_image_acquired[eye_index])
     return;
 
 #ifdef BAIJI_STEAMVR
-  if (g_ActiveConfig.vr_stereo_screen && g_ActiveConfig.stereo_mode == StereoMode::SBS)
+  if (g_ActiveConfig.vr_stereo_screen && g_ActiveConfig.stereo_mode == StereoMode::SideBySide)
   {
     // Frame StereoScreen: render both eyes before giving either image back.
     // SubmitStereoFlatFrame finishes their shared GPU work and releases the pair.
@@ -2055,6 +2298,7 @@ void VulkanOpenXR::ReleaseEyeTexture(uint32_t eye_index)
 
 void VulkanOpenXR::ReleaseLayeredTexture()
 {
+  DrainRecordingWorkerForDirectAccess();
   if (!m_layered_image_acquired)
     return;
 
@@ -2088,11 +2332,17 @@ void VulkanOpenXR::ReleaseLayeredTexture()
 
 bool VulkanOpenXR::SubmitFrame()
 {
+  DrainRecordingWorkerForDirectAccess();
   ASSERT(VR::g_openxr != nullptr);
 
 #if defined(ANDROID)
   static unsigned int s_openxr_vk_submit_frame_log_count = 0;
   static uint64_t s_openxr_vk_async_frame_id = 0;
+  // Direct-to-HMD skipped PresentBackbuffer, so this submit is the one that advances the frame
+  // resources (descriptor pools, per-frame buffers). With the window presented (mirror mode, or
+  // no session yet) PresentBackbuffer already advanced them; advancing again would make the next
+  // frame wait on the GPU work of this one.
+  const bool advance_frame = VR::g_openxr->IsDirectPresentActive();
   bool has_acquired_images = false;
   has_acquired_images |= m_layered_image_acquired;
   for (bool acquired : m_image_acquired)
@@ -2184,18 +2434,35 @@ bool VulkanOpenXR::SubmitFrame()
 
     // Submit the eye rendering work once per frame before releasing the swapchain
     // images back to the runtime. Do not wait for GPU completion here; waiting
-    // serializes the emulator, GPU, and Quest compositor every frame. We still
-    // advance the Vulkan frame resources because the Quest direct-to-HMD path
-    // skips PresentBackbuffer(), which normally resets descriptor pools.
+    // serializes the emulator, GPU, and Quest compositor every frame.
     StateTracker::GetInstance()->EndRenderPass();
     m_async_frame_finalization_in_flight.store(true, std::memory_order_release);
-    g_command_buffer_mgr->SubmitCommandBuffer(
-        true, false, true, VK_NULL_HANDLE, 0xFFFFFFFF,
-        [this, frame = std::move(pending_frame)](VkResult submit_result) mutable {
-          FinalizePendingXRFrame(std::move(frame), submit_result);
-        });
+    g_command_buffer_mgr->SubmitCommandBuffer(true, false, advance_frame, VK_NULL_HANDLE,
+                                              0xFFFFFFFF,
+                                              [this, frame = std::move(pending_frame)](VkResult submit_result) mutable {
+                                                FinalizePendingXRFrame(std::move(frame), submit_result);
+                                              });
     StateTracker::GetInstance()->InvalidateCachedState();
 
+    return true;
+  }
+
+  if (advance_frame)
+  {
+    // Nothing was rendered for the headset this time (OpenXR skipped rendering, or no XFB
+    // yet), but this is still the frame's only submit: retire the recorded game work and
+    // advance the frame resources, or they pile up until rendering resumes.
+    StateTracker::GetInstance()->EndRenderPass();
+    g_command_buffer_mgr->SubmitCommandBuffer(true, false, true);
+    StateTracker::GetInstance()->InvalidateCachedState();
+  }
+
+  if (VR::g_openxr->IsFrameThreadActive())
+  {
+    // No image was released this frame. Publishing now would pair the previously released
+    // images with this frame's pose (or reference images that were never released); the
+    // pacing thread keeps repeating the last published frame with its own pose instead.
+    m_frame_uses_layered_swapchain = false;
     return true;
   }
 #endif
@@ -2254,40 +2521,47 @@ bool VulkanOpenXR::SubmitFrame()
   return result;
 }
 
-bool VulkanOpenXR::SubmitFlatFrame()
+bool VulkanOpenXR::SubmitFlatFrame(bool stereo)
 {
+  DrainRecordingWorkerForDirectAccess();
   ASSERT(VR::g_openxr != nullptr);
 
 #if defined(ANDROID)
   // On Android the per-eye ReleaseEyeTexture only ends the render pass; the command-buffer
-  // submit and xrReleaseSwapchainImage are deferred to submit time. Flat mode has a single
-  // image, so do that here synchronously. advance_to_next_frame recycles descriptor pools
-  // because the Quest direct-to-HMD path skips PresentBackbuffer(). The spec only requires the
+  // submit and xrReleaseSwapchainImage are deferred to submit time. Flat mode doesn't go
+  // through SubmitFrame, so do that here synchronously: one submit for the panel image(s), then
+  // release every acquired eye image (a stereo panel acquires both). In direct-to-HMD mode
+  // this submit also advances the frame resources, since PresentBackbuffer() was skipped (with
+  // no panel image this time it is still the frame's only submit). The spec only requires the
   // writes to be submitted (not completed) before release; the shared graphics queue preserves
   // ordering, so we do not wait for the GPU.
-  if (m_image_acquired[0])
+  const bool any_acquired = m_image_acquired[0] || m_image_acquired[1];
+  if (any_acquired || VR::g_openxr->IsDirectPresentActive())
   {
     StateTracker::GetInstance()->EndRenderPass();
-    g_command_buffer_mgr->SubmitCommandBuffer(false, false, true);
+    g_command_buffer_mgr->SubmitCommandBuffer(false, false, VR::g_openxr->IsDirectPresentActive());
     StateTracker::GetInstance()->InvalidateCachedState();
-
+  }
+  for (uint32_t eye = 0; eye < 2; ++eye)
+  {
+    if (!m_image_acquired[eye])
+      continue;
     XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
     XrResult result = XR_SUCCESS;
     {
       auto queue_lock = AcquireGraphicsQueueLock();
-      result = xrReleaseSwapchainImage(m_eye_swapchains[0].swapchain, &release_info);
+      result = xrReleaseSwapchainImage(m_eye_swapchains[eye].swapchain, &release_info);
     }
     if (XR_FAILED(result))
     {
-      WARN_LOG_FMT(VIDEO, "OpenXR: xrReleaseSwapchainImage failed for flat panel ({}).",
+      WARN_LOG_FMT(VIDEO, "OpenXR: xrReleaseSwapchainImage failed for flat panel eye {} ({}).", eye,
                    static_cast<int>(result));
     }
-    m_image_acquired[0] = false;
+    m_image_acquired[eye] = false;
   }
 #endif
 
-  return VR::g_openxr->SubmitFlatQuadFrame(m_eye_swapchains[0].swapchain,
-                                           m_eye_swapchains[0].width, m_eye_swapchains[0].height);
+  return IOpenXRSwapchain::SubmitFlatFrame(stereo);
 }
 
 void VulkanOpenXR::FinalizeStereoFlatFrameAfterGPU(VkFence fence, bool have_pair,
@@ -2354,10 +2628,7 @@ void VulkanOpenXR::FinalizeStereoFlatFrameAfterGPU(VkFence fence, bool have_pair
 
     if (have_pair && VR::g_openxr->IsFrameThreadActive())
     {
-      if (!VR::g_openxr->SubmitStereoQuadFrame({m_eye_swapchains[0].swapchain,
-                                                 m_eye_swapchains[1].swapchain},
-                                                m_eye_swapchains[0].width,
-                                                m_eye_swapchains[0].height))
+      if (!VR::g_openxr->SubmitFlatQuadFrame(GetFlatQuadSource(0), GetFlatQuadSource(1)))
       {
         m_async_frame_finalization_failed.store(true, std::memory_order_release);
       }
@@ -2367,6 +2638,7 @@ void VulkanOpenXR::FinalizeStereoFlatFrameAfterGPU(VkFence fence, bool have_pair
 
 bool VulkanOpenXR::SubmitStereoFlatFrame()
 {
+  DrainRecordingWorkerForDirectAccess();
   ASSERT(VR::g_openxr != nullptr);
 
 #if defined(BAIJI_STEAMVR)
@@ -2474,9 +2746,204 @@ bool VulkanOpenXR::SubmitStereoFlatFrame()
   }
 #endif
 
-  return VR::g_openxr->SubmitStereoQuadFrame({m_eye_swapchains[0].swapchain, m_eye_swapchains[1].swapchain},
-                                             m_eye_swapchains[0].width, m_eye_swapchains[0].height);
+  return VR::g_openxr->SubmitFlatQuadFrame(GetFlatQuadSource(0), GetFlatQuadSource(1));
 }
+#if defined(ANDROID)
+bool VulkanOpenXR::StartVideoCapture(void* native_window, uint32_t width, uint32_t height)
+{
+  StopVideoCapture();
+  VideoCaptureSurface& capture = m_video_capture;
+  const VkDevice device = g_vulkan_context->GetDevice();
+  const VkPhysicalDevice physical_device = g_vulkan_context->GetPhysicalDevice();
+  Common::ScopeGuard cleanup([this] { StopVideoCapture(); });
+
+  const VkAndroidSurfaceCreateInfoKHR surface_info = {
+      VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, nullptr, 0,
+      static_cast<ANativeWindow*>(native_window)};
+  VkResult res = vkCreateAndroidSurfaceKHR(g_vulkan_context->GetVulkanInstance(), &surface_info,
+                                           nullptr, &capture.surface);
+  if (res != VK_SUCCESS)
+  {
+    LOG_VULKAN_ERROR(res, "Video capture: vkCreateAndroidSurfaceKHR failed: ");
+    return false;
+  }
+
+  // The eye images hold gamma-encoded colors behind UNORM views; a UNORM surface passes them to
+  // the encoder unchanged, which is what video expects.
+  u32 format_count = 0;
+  vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, capture.surface, &format_count, nullptr);
+  std::vector<VkSurfaceFormatKHR> formats(format_count);
+  vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, capture.surface, &format_count,
+                                       formats.data());
+  const auto format_it = std::ranges::find_if(formats, [](const VkSurfaceFormatKHR& format) {
+    return format.format == VK_FORMAT_R8G8B8A8_UNORM;
+  });
+  if (format_it == formats.end())
+  {
+    ERROR_LOG_FMT(VIDEO, "Video capture: the encoder surface offers no RGBA8 format.");
+    return false;
+  }
+
+  VkSurfaceCapabilitiesKHR caps;
+  res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical_device, capture.surface, &caps);
+  if (res != VK_SUCCESS)
+  {
+    LOG_VULKAN_ERROR(res, "Video capture: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed: ");
+    return false;
+  }
+  u32 image_count = std::max(caps.minImageCount + 1, 3u);
+  if (caps.maxImageCount != 0)
+    image_count = std::min(image_count, caps.maxImageCount);
+  VkCompositeAlphaFlagBitsKHR composite_alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+  if (!(caps.supportedCompositeAlpha & composite_alpha))
+    composite_alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+
+  const VkSwapchainCreateInfoKHR swapchain_info = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                                                   nullptr,
+                                                   0,
+                                                   capture.surface,
+                                                   image_count,
+                                                   format_it->format,
+                                                   format_it->colorSpace,
+                                                   {width, height},
+                                                   1,
+                                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                                   VK_SHARING_MODE_EXCLUSIVE,
+                                                   0,
+                                                   nullptr,
+                                                   VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+                                                   composite_alpha,
+                                                   VK_PRESENT_MODE_FIFO_KHR,
+                                                   VK_TRUE,
+                                                   VK_NULL_HANDLE};
+  res = vkCreateSwapchainKHR(device, &swapchain_info, nullptr, &capture.swapchain);
+  if (res != VK_SUCCESS)
+  {
+    LOG_VULKAN_ERROR(res, "Video capture: vkCreateSwapchainKHR failed: ");
+    return false;
+  }
+
+  vkGetSwapchainImagesKHR(device, capture.swapchain, &image_count, nullptr);
+  std::vector<VkImage> images(image_count);
+  vkGetSwapchainImagesKHR(device, capture.swapchain, &image_count, images.data());
+  const TextureConfig config(width, height, 1, 1, 1, AbstractTextureFormat::RGBA8,
+                             AbstractTextureFlag_RenderTarget, AbstractTextureType::Texture_2DArray);
+  const VkSemaphoreCreateInfo semaphore_info = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr,
+                                                0};
+  for (VkImage image : images)
+  {
+    auto texture = VKTexture::CreateAdopted(config, image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                            VK_IMAGE_LAYOUT_UNDEFINED);
+    auto framebuffer = texture ? VKFramebuffer::Create(texture.get(), nullptr, {}) : nullptr;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    if (!framebuffer ||
+        vkCreateSemaphore(device, &semaphore_info, nullptr, &semaphore) != VK_SUCCESS)
+    {
+      ERROR_LOG_FMT(VIDEO, "Video capture: could not wrap the encoder surface images.");
+      return false;
+    }
+    capture.textures.push_back(std::move(texture));
+    capture.framebuffers.push_back(std::move(framebuffer));
+    capture.present_semaphores.push_back(semaphore);
+  }
+
+  cleanup.Dismiss();
+  INFO_LOG_FMT(VIDEO, "Video capture: encoder surface {}x{}, {} images.", width, height,
+               image_count);
+  return true;
+}
+
+bool VulkanOpenXR::CaptureVideoFrame(AbstractTexture* eye_texture,
+                                     const MathUtil::Rectangle<int>& src_rect)
+{
+  VideoCaptureSurface& capture = m_video_capture;
+  if (capture.swapchain == VK_NULL_HANDLE || capture.failed || !eye_texture)
+    return !capture.failed;
+  // The copy shader samples a texture array; the per-eye swapchains use plain 2D views.
+  if (eye_texture->GetConfig().type != AbstractTextureType::Texture_2DArray)
+    return true;
+
+  DrainRecordingWorkerForDirectAccess();
+  // One secondary present per command buffer: a second capture before this one is submitted
+  // (a re-present) is skipped.
+  if (g_command_buffer_mgr->GetCurrentFenceCounter() == capture.last_capture_fence_counter)
+    return true;
+  const VkResult present_result = g_command_buffer_mgr->GetLastSecondaryPresentResult();
+  if (present_result != VK_SUCCESS && present_result != VK_SUBOPTIMAL_KHR)
+  {
+    LOG_VULKAN_ERROR(present_result, "Video capture: presenting to the encoder failed: ");
+    capture.failed = true;
+    return false;
+  }
+
+  // Never wait for the encoder: without a free image this frame is not recorded.
+  u32 image_index = 0;
+  const VkResult res = vkAcquireNextImageKHR(
+      g_vulkan_context->GetDevice(), capture.swapchain, 0,
+      g_command_buffer_mgr->GetCurrentSecondaryAcquireSemaphore(), VK_NULL_HANDLE, &image_index);
+  if (res == VK_NOT_READY || res == VK_TIMEOUT)
+    return true;
+  if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+  {
+    LOG_VULKAN_ERROR(res, "Video capture: vkAcquireNextImageKHR failed: ");
+    capture.failed = true;
+    return false;
+  }
+
+  VKTexture* const target = capture.textures[image_index].get();
+  target->OverrideImageLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+  VKFramebuffer* const framebuffer = capture.framebuffers[image_index].get();
+  StateTracker::GetInstance()->EndRenderPass();
+  const MathUtil::Rectangle<int> target_rect(0, 0, static_cast<int>(framebuffer->GetWidth()),
+                                             static_cast<int>(framebuffer->GetHeight()));
+  g_gfx->ScaleTexture(framebuffer, target_rect, eye_texture, src_rect);
+
+  DrainRecordingWorkerForDirectAccess();
+  StateTracker::GetInstance()->EndRenderPass();
+  const VkCommandBuffer command_buffer = g_command_buffer_mgr->GetCurrentCommandBuffer();
+  target->TransitionToLayout(command_buffer, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  // The runtime gets the eye image back in the layout it handed it over in.
+  static_cast<VKTexture*>(eye_texture)
+      ->TransitionToLayout(command_buffer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  g_command_buffer_mgr->SetCurrentSecondaryPresent(capture.swapchain, image_index,
+                                                   capture.present_semaphores[image_index]);
+  capture.last_capture_fence_counter = g_command_buffer_mgr->GetCurrentFenceCounter();
+  return true;
+}
+
+void VulkanOpenXR::StopVideoCapture()
+{
+  VideoCaptureSurface& capture = m_video_capture;
+  if (capture.surface == VK_NULL_HANDLE && capture.swapchain == VK_NULL_HANDLE)
+    return;
+
+  const VkDevice device = g_vulkan_context->GetDevice();
+  if (capture.swapchain != VK_NULL_HANDLE && g_command_buffer_mgr &&
+      !g_command_buffer_mgr->IsDeviceLost())
+  {
+    // Submit a present still recorded in the current command buffer, then wait until the GPU
+    // and the presentation engine are done with the images.
+    DrainRecordingWorkerForDirectAccess();
+    StateTracker::GetInstance()->EndRenderPass();
+    g_command_buffer_mgr->SubmitCommandBuffer(false, true);
+    StateTracker::GetInstance()->InvalidateCachedState();
+    auto queue_lock = AcquireGraphicsQueueLock();
+    vkQueueWaitIdle(g_vulkan_context->GetPresentQueue());
+  }
+
+  capture.framebuffers.clear();
+  capture.textures.clear();
+  for (VkSemaphore semaphore : capture.present_semaphores)
+    vkDestroySemaphore(device, semaphore, nullptr);
+  capture.present_semaphores.clear();
+  if (capture.swapchain != VK_NULL_HANDLE)
+    vkDestroySwapchainKHR(device, capture.swapchain, nullptr);
+  if (capture.surface != VK_NULL_HANDLE)
+    vkDestroySurfaceKHR(g_vulkan_context->GetVulkanInstance(), capture.surface, nullptr);
+  capture = {};
+  INFO_LOG_FMT(VIDEO, "Video capture: encoder surface released.");
+}
+#endif
 
 }  // namespace Vulkan
 

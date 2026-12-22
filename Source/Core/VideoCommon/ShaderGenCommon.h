@@ -129,6 +129,21 @@ enum class VRPassthroughCoverageShaderMode : u32
 
 VRPassthroughCoverageShaderMode GetVRPassthroughCoverageShaderMode();
 
+// A game's PassthroughGlows, for the MRT coverage: glows show over the camera feed. Set per draw by
+// VertexManagerBase, on the few draws it concerns (pixel_shader_uid_data::vr_coverage_glow).
+// - A camera window (a sky, a Passthrough override: passthrough alpha 0) is drawn black, so what
+//   is added over it later is the added light alone, without the sky's colour.
+// - An additive draw (destination factor One) raises the coverage by the light it adds (its
+//   brightest channel w): coverage' = coverage + w * (1 - coverage), GetVRCoverageBlendState.
+//   Super Mario Galaxy's path arcs are drawn that way over its sky.
+enum class VRCoverageGlow : u32
+{
+  None = 0,
+  BlackWindow = 1,
+  AddOne = 2,       // source factor One
+  AddSrcAlpha = 3,  // source factor SrcAlpha
+};
+
 /**
  * Generates a shader constant profile which can be used to query which constants are used in a
  * shader
@@ -190,7 +205,7 @@ union ShaderHostConfig
   BitField<28, 1, bool, u32> backend_vs_point_line_expand;
   BitField<29, 1, bool, u32> backend_gl_layer_in_fs;
   BitField<30, 1, bool, u32> vr_stereo;  // OpenXR per-eye HMD projection active
-  BitField<31, 1, bool, u32> vk_multiview;  // VK_KHR_multiview path: VS does per-eye, GS skips stereo
+  BitField<31, 1, bool, u32> vk_multiview;  // VK_KHR_multiview: VS does per-view, no stereo GS
 
   static ShaderHostConfig GetCurrent();
 };
@@ -216,6 +231,28 @@ void GenerateLineOffset(ShaderCode& object, std::string_view indent0, std::strin
 void GenerateVSLineExpansion(ShaderCode& object, std::string_view indent, u32 texgens);
 
 void GenerateVSPointExpansion(ShaderCode& object, std::string_view indent, u32 texgens);
+
+// VR, perspective route (PerEyeScreenTexCoords): the texgen flagged in cvr_screen_texgen is the
+// vertex's place on the game's screen; recompute it with the eye's projection (vp, row0, row1 and
+// zrow in scope where this is emitted) and write it to <output>.tex<i>.
+void GenerateVRScreenTexGen(ShaderCode& object, std::string_view indent, std::string_view output,
+                            u32 texgens);
+
+// VR, perspective route: an orthographic draw put back in the 3D scene at the depth it writes
+// (the Scene handling, cstereo.w = 1.25) has its view point <vp> taken to the scene camera's view
+// first (VR::CalculateVRSceneDepthPlacement: cvr_screen.xy the depth terms, cvr_pane_remap the
+// x and y terms). Any other draw of the route has <vp>.xy remapped by cvr_pane_remap
+// (vp.xy * xy + vp.z * zw): the identity, or an N64 game's view (VR::CalculateVRN64ViewRemap).
+void GenerateVRSceneDepthPlacement(ShaderCode& object, std::string_view indent,
+                                   std::string_view vp);
+
+// VR, perspective route: a scene draw the game cuts with a window of its screen
+// (VR::GetVRSceneWindow; cvr_pane_clip is the window in the draw's NDC, open otherwise) gets
+// in <clip> the distances {left, right, bottom, top} to the planes through the game's camera and
+// the window's edges, from its game clip position <pos>. <corrected>: <pos> already had the VS's
+// pixel-centre correction (the GS), undone first.
+void GenerateVRSceneScissorPlanes(ShaderCode& object, std::string_view indent, std::string_view pos,
+                                  bool corrected, std::string_view clip);
 
 // We use the flag "centroid" to fix some MSAA rendering bugs. With MSAA, the
 // pixel shader will be executed for each pixel which has at least one passed sample.
@@ -287,6 +324,9 @@ void WriteSwitch(ShaderCode& out, APIType ApiType, std::string_view variable,
 #define I_VR_PASSTHROUGH_ALPHA "cvr_passthrough_alpha"
 #define I_VR_SCREEN_DEPTH_NEAR "cvr_screen_depth_near"
 #define I_VR_SCREEN_DEPTH_RANGE "cvr_screen_depth_range"
+#define I_VR_DRAW_ID "cvr_draw_id"
+#define I_VR_SKY_HORIZON "cvr_sky_horizon"
+#define I_VR_COVERAGE_TINT "cvr_coverage_tint"
 
 #define I_POSNORMALMATRIX "cpnmtx"
 #define I_PROJECTION "cproj"
@@ -313,6 +353,8 @@ void WriteSwitch(ShaderCode& out, APIType ApiType, std::string_view variable,
 #define I_HEAD_PARAMS "cvr_head_params"
 #define I_VR_PIXELCENTER "cvr_pixelcenter"
 #define I_VR_PANE_REMAP "cvr_pane_remap"
+#define I_VR_PANE_CLIP "cvr_pane_clip"
+#define I_VR_SCREEN_TEXGEN "cvr_screen_texgen"
 
 static const char s_shader_uniforms[] = "\tuint    components;\n"
                                         "\tuint    xfmem_dualTexInfo;\n"
@@ -368,21 +410,6 @@ static const char s_geometry_shader_uniforms[] = "\tfloat4 " I_STEREOPARAMS ";\n
                                                  "\tfloat4 " I_HEAD_PROJ "[4];\n"
                                                  "\tfloat4 " I_HEAD_PARAMS ";\n"
                                                  "\tfloat4 " I_VR_PIXELCENTER ";\n"
-                                                 "\tfloat4 " I_VR_PANE_REMAP ";\n";
-
-constexpr std::string_view CUSTOM_PIXELSHADER_COLOR_FUNC = "customShaderColor";
-
-struct CustomPixelShader
-{
-  std::string custom_shader;
-  std::string material_uniform_block;
-
-  bool operator==(const CustomPixelShader& other) const = default;
-};
-
-struct CustomPixelShaderContents
-{
-  std::vector<CustomPixelShader> shaders;
-
-  bool operator==(const CustomPixelShaderContents& other) const = default;
-};
+                                                 "\tfloat4 " I_VR_PANE_REMAP ";\n"
+                                                 "\tfloat4 " I_VR_PANE_CLIP ";\n"
+                                                 "\tfloat4 " I_VR_SCREEN_TEXGEN "[3];\n";

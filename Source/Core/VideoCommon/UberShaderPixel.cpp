@@ -18,7 +18,7 @@ namespace UberShader
 {
 // Bumped to 3: dedicated VR passthrough coverage output modes.
 // Bumped to 4: coverage output carries the fragment blend alpha for blended draws.
-static constexpr u32 UBER_PIXEL_SHADER_CODE_VERSION = 5;
+static constexpr u32 UBER_PIXEL_SHADER_CODE_VERSION = 6;
 
 PixelShaderUid GetPixelShaderUid()
 {
@@ -50,7 +50,8 @@ void ClearUnusedPixelShaderUidBits(APIType api_type, const ShaderHostConfig& hos
   if (host_config.backend_shader_framebuffer_fetch || !host_config.backend_dual_source_blend)
     uid_data->no_dual_src = 1;
   // Dual source is always enabled in the shader if this bug is not present
-  else if (!DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DUAL_SOURCE_BLENDING))
+  else if (!DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DUAL_SOURCE_BLENDING) &&
+           !g_ActiveConfig.PruneUnusedDualSourceOutputs())
     uid_data->no_dual_src = 0;
 
   // The MRT coverage output cannot coexist with a dual-source (Index 1) output when
@@ -100,8 +101,7 @@ ShaderCode GenPixelShader(APIType api_type, const ShaderHostConfig& host_config,
   ASSERT_MSG(VIDEO, !(use_dual_source && use_framebuffer_fetch),
              "If you're using framebuffer fetch, you shouldn't need dual source blend!");
 
-  if (host_config.vr_stereo && host_config.vk_multiview &&
-      (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
+  if (host_config.vk_multiview && (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
   {
     out.Write("#extension GL_EXT_multiview : require\n");
   }
@@ -636,8 +636,7 @@ ShaderCode GenPixelShader(APIType api_type, const ShaderHostConfig& host_config,
               "  float4 ocol1;\n");
   }
 
-  if (host_config.vr_stereo && host_config.vk_multiview &&
-      (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
+  if (host_config.vk_multiview && (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
   {
     // Use the active multiview eye for stereo render targets. sampleTexture() clamps against the
     // actual texture depth, so normal single-layer textures stay on layer 0.
@@ -1064,7 +1063,8 @@ ShaderCode GenPixelShader(APIType api_type, const ShaderHostConfig& host_config,
 
   out.Write("  // Alpha Test\n");
 
-  if (early_depth && DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DISCARD_WITH_EARLY_Z))
+  if (early_depth && DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DISCARD_WITH_EARLY_Z) &&
+      host_config.backend_shader_framebuffer_fetch)
   {
     // Instead of using discard, fetch the framebuffer's color value and use it as the output
     // for this fragment.
@@ -1269,6 +1269,19 @@ ShaderCode GenPixelShader(APIType api_type, const ShaderHostConfig& host_config,
 
   }
 
+  if (uid_data->vr_draw_id)
+  {
+    // Draw-ID pass (VR::AgentCapture): the fragment passed the alpha test, so its draw's index
+    // goes out in place of the colour (16 bits in red and green; blue marks a draw). A fragment
+    // whose source-alpha blend would contribute nothing shows nothing: dropped.
+    out.Write("  if (blend_enable && blend_src_factor == {}u && TevResult.a == 0)\n"
+              "    discard_fragment;\n",
+              static_cast<u32>(SrcBlendFactor::SrcAlpha));
+    out.Write("  {} = float4(float(" I_VR_DRAW_ID " & 255u) / 255.0, float((" I_VR_DRAW_ID
+              " >> 8u) & 255u) / 255.0, 1.0, 1.0);\n",
+              use_framebuffer_fetch ? "real_ocol0" : "ocol0");
+  }
+
   if (bounding_box)
   {
     out.Write("  if (bpmem_bounding_box) {{\n"
@@ -1276,7 +1289,8 @@ ShaderCode GenPixelShader(APIType api_type, const ShaderHostConfig& host_config,
               "  }}\n");
   }
 
-  if (use_framebuffer_fetch)
+  // The draw-ID output is final: no blending in the shader over it.
+  if (use_framebuffer_fetch && !uid_data->vr_draw_id)
   {
     using Common::EnumMap;
 
@@ -1360,10 +1374,12 @@ ShaderCode GenPixelShader(APIType api_type, const ShaderHostConfig& host_config,
   // The coverage output carries the fragment's blend alpha in .a so blended draws blend
   // their coverage the same way their color blends (see GetVRCoverageBlendState); opaque
   // pipelines disable blending on the coverage attachment, so .a is ignored there.
+  if (uid_data->vr_coverage_mode != VRPassthroughCoverageShaderMode::None)
+    WriteVRPassthroughAlpha(out, "  ");
   if (uid_data->vr_coverage_mode == VRPassthroughCoverageShaderMode::MRT)
-    out.Write("  vr_coverage = float4(" I_VR_PASSTHROUGH_ALPHA ", 0.0, 0.0, ocol0.a);\n");
+    out.Write("  vr_coverage = float4(vr_passthrough_alpha, 0.0, 0.0, vr_coverage_weight);\n");
   else if (uid_data->vr_coverage_mode == VRPassthroughCoverageShaderMode::CoverageOnly)
-    out.Write("  ocol0 = float4(" I_VR_PASSTHROUGH_ALPHA ", 0.0, 0.0, ocol0.a);\n");
+    out.Write("  ocol0 = float4(vr_passthrough_alpha, 0.0, 0.0, vr_coverage_weight);\n");
 
   out.Write("}}\n"
             "\n"

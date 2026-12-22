@@ -50,4 +50,5 @@ private:
   ConfigBool* m_show_proj_statistics;
   ConfigBool* m_show_shader_flags;
   ConfigBool* m_show_shader_hunting;
+  ConfigBool* m_show_internal_resolution;
 };

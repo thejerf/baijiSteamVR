@@ -25,6 +25,11 @@
     <uses-feature
         android:name="com.oculus.feature.PASSTHROUGH"
         android:required="false" />
+    <!-- Lets the system keyboard show over the immersive session as an overlay: the in-game VR
+         menu's text fields use it (EmulationActivity.showVRMenuKeyboard). -->
+    <uses-feature
+        android:name="oculus.software.overlay_keyboard"
+        android:required="false" />
 
     <application>
         <uses-native-library
@@ -36,9 +41,12 @@
         <meta-data
             android:name="com.oculus.vr.focusaware"
             android:value="true" />
+        <!-- Quest 3/3S: 1 = one GPU performance level more and one CPU level less, -1 the reverse,
+             0 neither. Set by the questTradeCpuForGpu Gradle property (default -1: emulation is
+             CPU-heavy). -->
         <meta-data
             android:name="com.oculus.trade_cpu_for_gpu_amount"
-            android:value="-1" />
+            android:value="${questTradeCpuForGpu}" />
 
         <activity
             android:name=".activities.EmulationActivity"

@@ -7,6 +7,7 @@
 
 #include <vector>
 
+#include "DolphinQt/Config/CameraDepthLimitWidgets.h"
 #include "VideoCommon/ElementsGroupManager.h"
 
 class QCheckBox;
@@ -64,12 +65,18 @@ private:
   QListWidget* m_profile_layers_list = nullptr;
   QComboBox* m_handling_combo = nullptr;
   QCheckBox* m_preserve_stereo_efb_check = nullptr;
+  QCheckBox* m_mono_efb_copy_check = nullptr;
   QLabel* m_screen_pane_depth_label = nullptr;
   QComboBox* m_screen_pane_depth_combo = nullptr;
+  QLabel* m_screen_pane_reference_label = nullptr;
+  QDoubleSpinBox* m_screen_pane_reference_spin = nullptr;
+  QLabel* m_screen_pane_strength_label = nullptr;
+  QSpinBox* m_screen_pane_strength_spin = nullptr;
   QDoubleSpinBox* m_element_depth_spin = nullptr;
   QLabel* m_element_depth_label = nullptr;
   QDoubleSpinBox* m_units_per_meter_spin = nullptr;
   QLabel* m_units_per_meter_label = nullptr;
+  CameraDepthLimitWidgets m_depth_limits;
   QDoubleSpinBox* m_passthrough_opacity_spin = nullptr;
   QLabel* m_passthrough_opacity_label = nullptr;
   QLabel* m_anchor_right_label = nullptr;
@@ -108,6 +115,10 @@ private:
   QCheckBox* m_runtime_use_viewport_check = nullptr;
   QCheckBox* m_runtime_use_scissor_check = nullptr;
   QCheckBox* m_runtime_use_render_state_check = nullptr;
+  QCheckBox* m_runtime_use_load_check = nullptr;
+  QLabel* m_runtime_load_label = nullptr;
+  QSpinBox* m_runtime_load_min_spin = nullptr;
+  QSpinBox* m_runtime_load_max_spin = nullptr;
   QCheckBox* m_clear_efb_check = nullptr;
   QLabel* m_clear_efb_min_label = nullptr;
   QSpinBox* m_clear_efb_min_spin = nullptr;

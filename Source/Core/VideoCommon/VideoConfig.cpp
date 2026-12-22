@@ -4,6 +4,7 @@
 #include "VideoCommon/VideoConfig.h"
 
 #include <algorithm>
+#include <atomic>
 #include <optional>
 
 #include "Common/CPUDetect.h"
@@ -33,6 +34,9 @@
 #include "VideoCommon/TextureCacheBase.h"
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/XFMemory.h"
+#ifdef ENABLE_VR
+#include "VideoCommon/VR/FrameInterpolation.h"
+#endif
 
 VideoConfig g_Config;
 VideoConfig g_ActiveConfig;
@@ -40,19 +44,46 @@ BackendInfo g_backend_info;
 static std::optional<CPUThreadConfigCallback::ConfigChangedCallbackID>
     s_config_changed_callback_id = std::nullopt;
 static Common::EventHook s_check_config_event;
+#ifdef ENABLE_VR
+static std::atomic<bool> s_vr_stopped{false};
+#endif
 
-static bool IsVSyncActive(bool enabled)
+static bool IsVSyncActive(const VideoConfig& config)
 {
-  // Vsync is disabled when the throttler is disabled by the tab key.
-  return enabled && !Core::GetIsThrottlerTempDisabled() &&
+  // Vsync is disabled when the throttler is disabled by the tab key. A VR session paces frames
+  // itself (xrWaitFrame); waiting on the desktop mirror's vertical blank as well would tie the
+  // emulation to the monitor's refresh rate (a 60 Hz monitor throttling a 90 Hz headset).
+  return config.bVSync && !config.VRSessionActive() && !Core::GetIsThrottlerTempDisabled() &&
          Config::Get(Config::MAIN_EMULATION_SPEED) == 1.0;
 }
 
 void UpdateActiveConfig()
 {
   g_ActiveConfig = g_Config;
-  g_ActiveConfig.bVSyncActive = IsVSyncActive(g_ActiveConfig.bVSync);
+#if defined(ENABLE_VR) && !defined(ANDROID)
+  if (s_vr_stopped.load(std::memory_order_acquire))
+  {
+    // Mono, whatever the stereoscopy settings: they were chosen for the headset or its flat panel,
+    // not for this window.
+    g_ActiveConfig.stereo_mode = StereoMode::Off;
+    g_ActiveConfig.vr_flat_screen = false;
+    g_ActiveConfig.vr_stereo_screen = false;
+  }
+#endif
+  g_ActiveConfig.bVSyncActive = IsVSyncActive(g_ActiveConfig);
 }
+
+#ifdef ENABLE_VR
+void SetVRStopped(bool stopped)
+{
+  s_vr_stopped.store(stopped, std::memory_order_release);
+}
+
+bool IsVRStopped()
+{
+  return s_vr_stopped.load(std::memory_order_acquire);
+}
+#endif
 
 void VideoConfig::Refresh()
 {
@@ -99,7 +130,12 @@ void VideoConfig::Refresh()
       Config::Get(Config::GFX_WIDESCREEN_HEURISTIC_STANDARD_RATIO);
   widescreen_heuristic_widescreen_ratio =
       Config::Get(Config::GFX_WIDESCREEN_HEURISTIC_WIDESCREEN_RATIO);
-  bCrop = Config::Get(Config::GFX_CROP);
+  bCropToAspectRatio = Config::Get(Config::GFX_CROP_TO_ASPECT_RATIO);
+  bCropCustom = Config::Get(Config::GFX_CROP_CUSTOM);
+  iCropCustomLeft = Config::Get(Config::GFX_CROP_CUSTOM_LEFT);
+  iCropCustomTop = Config::Get(Config::GFX_CROP_CUSTOM_TOP);
+  iCropCustomRight = Config::Get(Config::GFX_CROP_CUSTOM_RIGHT);
+  iCropCustomBottom = Config::Get(Config::GFX_CROP_CUSTOM_BOTTOM);
   iSafeTextureCache_ColorSamples = Config::Get(Config::GFX_SAFE_TEXTURE_CACHE_COLOR_SAMPLES);
   bShowFPS = Config::Get(Config::GFX_SHOW_FPS);
   bShowFTimes = Config::Get(Config::GFX_SHOW_FTIMES);
@@ -115,6 +151,7 @@ void VideoConfig::Refresh()
   bOverlayScissorStats = Config::Get(Config::GFX_OVERLAY_SCISSOR_STATS);
   bOverlayShaderFlags = Config::Get(Config::GFX_OVERLAY_SHADER_FLAGS);
   bOverlayShaderHunting = Config::Get(Config::GFX_OVERLAY_SHADER_HUNTING);
+  bShowInternalResolution = Config::Get(Config::GFX_SHOW_INTERNAL_RESOLUTION);
   bDumpTextures = Config::Get(Config::GFX_DUMP_TEXTURES);
   bDumpMipmapTextures = Config::Get(Config::GFX_DUMP_MIP_TEXTURES);
   bDumpBaseTextures = Config::Get(Config::GFX_DUMP_BASE_TEXTURES);
@@ -136,6 +173,7 @@ void VideoConfig::Refresh()
   bBorderlessFullscreen = Config::Get(Config::GFX_BORDERLESS_FULLSCREEN);
   bEnableValidationLayer = Config::Get(Config::GFX_ENABLE_VALIDATION_LAYER);
   bBackendMultithreading = Config::Get(Config::GFX_BACKEND_MULTITHREADING);
+  bVulkanRecordingWorker = Config::Get(Config::GFX_VULKAN_RECORDING_WORKER);
   iCommandBufferExecuteInterval = Config::Get(Config::GFX_COMMAND_BUFFER_EXECUTE_INTERVAL);
   bShaderCache = Config::Get(Config::GFX_SHADER_CACHE);
   bWaitForShadersBeforeStarting = Config::Get(Config::GFX_WAIT_FOR_SHADERS_BEFORE_STARTING);
@@ -154,6 +192,11 @@ void VideoConfig::Refresh()
   fArbitraryMipmapDetectionThreshold =
       Config::Get(Config::GFX_ENHANCE_ARBITRARY_MIPMAP_DETECTION_THRESHOLD);
   bHDR = Config::Get(Config::GFX_ENHANCE_HDR_OUTPUT);
+  {
+    const int rate = Config::Get(Config::GFX_FRAME_INTERPOLATION_RATE);
+    iFrameInterpolationRate =
+        rate == FRAME_INTERPOLATION_AUTO || rate == 90 || rate == 120 || rate == 144 ? rate : 0;
+  }
 
   color_correction.bCorrectColorSpace = Config::Get(Config::GFX_CC_CORRECT_COLOR_SPACE);
   color_correction.game_color_space = Config::Get(Config::GFX_CC_GAME_COLOR_SPACE);
@@ -190,16 +233,38 @@ void VideoConfig::Refresh()
     break;
   }
 
-  if (vr_openxr_enabled)
+  if (vr_openxr_enabled && vr_stereo_screen && !vr_flat_screen)
   {
-    // Immersive VR uses DolphinXR's existing per-eye rendering path. Stereo-screen mode
-    // reuses Dolphin's SBS pipeline and submits its eyes as separate OpenXR quad layers.
-    if (vr_flat_screen)
+    // Stereo-screen mode reuses Dolphin's SBS pipeline and submits its eyes as separate OpenXR
+    // quad layers.
+    stereo_mode = StereoMode::SideBySide;
+  }
+  else if (vr_openxr_enabled && !vr_flat_screen)
+  {
+    // OpenXR mode is driven by a dedicated VR setting.
+    stereo_mode = StereoMode::OpenXR;
+  }
+  else if (vr_openxr_enabled)
+  {
+    // Flat panel: the session keeps running and the present path swaps to quad layers. Dolphin's
+    // own stereoscopy (Enhancements) gives the panel depth, one quad per eye. Every 3D mode
+    // renders the two layers those quads show; the modes that merge both layers into one
+    // picture (anaglyph, passive, quad-buffered) become side-by-side, so the per-eye blits never
+    // run their merge shader and no backend sets up a quad-buffered window.
+    vr_stereo_screen = false;
+    switch (stereo_mode)
+    {
+    case StereoMode::OpenXR:
       stereo_mode = StereoMode::Off;
-    else if (vr_stereo_screen)
-      stereo_mode = StereoMode::SBS;
-    else
-      stereo_mode = StereoMode::OpenXR;
+      break;
+    case StereoMode::Anaglyph:
+    case StereoMode::Passive:
+    case StereoMode::QuadBuffer:
+      stereo_mode = StereoMode::SideBySide;
+      break;
+    default:
+      break;
+    }
   }
   else
   {
@@ -253,7 +318,11 @@ void VideoConfig::Refresh()
                                         Config::GFX_VR_HEAD_LOCKED_CURVATURE_MAX);
   vr_dont_clear_screen = Config::Get(Config::GFX_VR_DONT_CLEAR_SCREEN);
   vr_load_custom_shaders = Config::Get(Config::GFX_VR_LOAD_CUSTOM_SHADERS);
-  vr_disable_cpu_cull = Config::Get(Config::GFX_VR_DISABLE_CPU_CULL);
+  vr_head_cpu_cull = Config::Get(Config::GFX_VR_HEAD_CPU_CULL);
+  vr_nonblocking_efb_access = Config::Get(Config::GFX_VR_NONBLOCKING_EFB_ACCESS);
+  vr_async_efb_copies = Config::Get(Config::GFX_VR_ASYNC_EFB_COPIES);
+  vr_nonblocking_perf_queries = Config::Get(Config::GFX_VR_NONBLOCKING_PERF_QUERIES);
+  vr_efb_copy_diagnostics = Config::Get(Config::GFX_VR_EFB_COPY_DIAGNOSTICS);
 #ifdef BAIJI_STEAMVR
   vr_mirror_view = OpenXRMirrorView::None;
 #else
@@ -263,8 +332,20 @@ void VideoConfig::Refresh()
   vr_tracking_mode = Config::Get(Config::GFX_VR_TRACKING_MODE);
   vr_use_openxr_play_space_center = Config::Get(Config::GFX_VR_USE_OPENXR_PLAY_SPACE_CENTER);
   vr_use_xr_pacing_thread = Config::Get(Config::GFX_VR_USE_XR_PACING_THREAD);
+  vr_input_poll_hz = Config::Get(Config::GFX_VR_INPUT_POLL_HZ);
+  vr_perf_counters = Config::Get(Config::GFX_VR_PERF_COUNTERS);
+  vr_d3d12_dred = Config::Get(Config::GFX_VR_D3D12_DRED);
   vr_eager_heartbeat = Config::Get(Config::GFX_VR_EAGER_HEARTBEAT);
   vr_requested_refresh_rate = Config::Get(Config::GFX_VR_REQUESTED_REFRESH_RATE);
+  vr_frame_interpolation = Config::Get(Config::GFX_VR_FRAME_INTERPOLATION);
+  vr_frame_interpolation_debug_weight =
+      Config::Get(Config::GFX_VR_FRAME_INTERPOLATION_DEBUG_WEIGHT);
+  vr_frame_interpolation_log = Config::Get(Config::GFX_VR_FRAME_INTERPOLATION_LOG);
+  vr_frame_interpolation_dump = Config::Get(Config::GFX_VR_FRAME_INTERPOLATION_DUMP);
+  vr_frame_interpolation_camera_estimate =
+      Config::Get(Config::GFX_VR_FRAME_INTERPOLATION_CAMERA_ESTIMATE);
+  vr_frame_interpolation_vertex_blends =
+      Config::Get(Config::GFX_VR_FRAME_INTERPOLATION_VERTEX_BLENDS);
   if (!Config::GetAsString(Config::GFX_VR_REFERENCE_SPACE_MODE.GetLocation()) &&
       vr_use_openxr_play_space_center)
   {
@@ -281,11 +362,24 @@ void VideoConfig::Refresh()
   vr_detect_render_targets = Config::Get(Config::GFX_VR_DETECT_RENDER_TARGETS);
   vr_ortho_scissor_fix = Config::Get(Config::GFX_VR_ORTHO_SCISSOR_FIX);
   vr_detect_skybox = Config::Get(Config::GFX_VR_DETECT_SKYBOX);
+  vr_skybox_max_offset = std::max(Config::Get(Config::GFX_VR_SKYBOX_MAX_OFFSET), 0.0f);
+  vr_sky_max_relative_offset = std::max(Config::Get(Config::GFX_VR_SKY_MAX_RELATIVE_OFFSET), 0.0f);
+  vr_scene_hud_depth = std::max(Config::Get(Config::GFX_VR_SCENE_HUD_DEPTH), 0.0f);
+  vr_open_scene_windows = Config::Get(Config::GFX_VR_OPEN_SCENE_WINDOWS);
+  vr_n64_fov = Config::Get(Config::GFX_VR_N64_FOV);
+  vr_skip_background_fill = Config::Get(Config::GFX_VR_SKIP_BACKGROUND_FILL);
   vr_metroid_thermal_visor_fix = Config::Get(Config::GFX_VR_METROID_THERMAL_VISOR_FIX);
   vr_metroid_d3d_thermal_palette_fix =
       Config::Get(Config::GFX_VR_METROID_D3D_THERMAL_PALETTE_FIX);
+  vr_gaze_ram_copies = Config::Get(Config::GFX_VR_GAZE_RAM_COPIES);
+  vr_per_eye_screen_copies = Config::Get(Config::GFX_VR_PER_EYE_SCREEN_COPIES);
+  vr_per_eye_screen_tex_coords = Config::Get(Config::GFX_VR_PER_EYE_SCREEN_TEX_COORDS);
   vr_passthrough = Config::Get(Config::GFX_VR_PASSTHROUGH);
+  vr_flat_screen_passthrough = Config::Get(Config::GFX_VR_FLAT_SCREEN_PASSTHROUGH);
   vr_passthrough_remove_black_bg = Config::Get(Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_BG);
+  vr_passthrough_sky = Config::Get(Config::GFX_VR_PASSTHROUGH_SKY);
+  vr_passthrough_whole_sky = Config::Get(Config::GFX_VR_PASSTHROUGH_WHOLE_SKY);
+  vr_passthrough_glows = Config::Get(Config::GFX_VR_PASSTHROUGH_GLOWS);
   vr_passthrough_remove_black_clears =
       Config::Get(Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_CLEARS);
   vr_passthrough_scene_opacity =
@@ -322,6 +416,7 @@ void VideoConfig::Refresh()
   bCopyEFBScaled = Config::Get(Config::GFX_HACK_COPY_EFB_SCALED);
   bEFBEmulateFormatChanges = Config::Get(Config::GFX_HACK_EFB_EMULATE_FORMAT_CHANGES);
   bVertexRounding = Config::Get(Config::GFX_HACK_VERTEX_ROUNDING);
+  bScreenRecordingCompatibility = Config::Get(Config::GFX_HACK_SCREEN_RECORDING_COMPATIBILITY);
   iEFBAccessTileSize = Config::Get(Config::GFX_HACK_EFB_ACCESS_TILE_SIZE);
   iMissingColorValue = Config::Get(Config::GFX_HACK_MISSING_COLOR_VALUE);
   bFastTextureSampling = Config::Get(Config::GFX_HACK_FAST_TEXTURE_SAMPLING);
@@ -449,6 +544,7 @@ void CheckForConfigChanges()
   const float old_vr_screen_size = g_ActiveConfig.vr_screen_size;
   const float old_vr_head_locked_curvature = g_ActiveConfig.vr_head_locked_curvature;
   const bool old_vr_passthrough_enabled = g_ActiveConfig.VRPassthroughEnabled();
+  const bool old_prune_dual_source = g_ActiveConfig.PruneUnusedDualSourceOutputs();
   const bool old_vr_reveal_unrendered = g_ActiveConfig.vr_passthrough_remove_black_bg;
   const auto old_vr_passthrough_coverage_mode =
       g_ActiveConfig.vr_passthrough_coverage_mode;
@@ -516,8 +612,10 @@ void CheckForConfigChanges()
   const bool vr_passthrough_resources_changed =
       old_vr_passthrough_enabled != g_ActiveConfig.VRPassthroughEnabled() ||
       old_vr_reveal_unrendered != g_ActiveConfig.vr_passthrough_remove_black_bg;
+  // The dual-source pruning only changes pipelines, which this bit's shader reload rebuilds.
   if (vr_passthrough_resources_changed ||
-      old_vr_passthrough_coverage_mode != g_ActiveConfig.vr_passthrough_coverage_mode)
+      old_vr_passthrough_coverage_mode != g_ActiveConfig.vr_passthrough_coverage_mode ||
+      old_prune_dual_source != g_ActiveConfig.PruneUnusedDualSourceOutputs())
   {
     changed_bits |= CONFIG_CHANGE_BIT_VR_PASSTHROUGH;
   }
@@ -527,6 +625,12 @@ void CheckForConfigChanges()
     return;
 
   float old_scale = g_framebuffer_manager->GetEFBScale();
+
+  // A switch between VR stereo and the flat screen while a game runs: EFB foveation is a VR
+  // stereo choice, so the new EFB decides it again (the host config changed with the mode, so the
+  // shaders and EFB pipelines are rebuilt below).
+  if ((old_stereo == StereoMode::OpenXR) != (g_ActiveConfig.stereo_mode == StereoMode::OpenXR))
+    g_framebuffer_manager->ResetEFBFoveation();
 
   // Framebuffer changed?
   if (changed_bits & (CONFIG_CHANGE_BIT_MULTISAMPLES | CONFIG_CHANGE_BIT_STEREO_MODE |
@@ -549,10 +653,12 @@ void CheckForConfigChanges()
   {
     OSD::AddMessage("Video config changed, reloading shaders.", OSD::Duration::NORMAL);
     g_gfx->WaitForGPUIdle();
+#ifdef ENABLE_VR
+    // Retained frames point to the pipelines the reload destroys.
+    VR::FrameInterpolation::DropFrames("shaders reloaded");
+#endif
     g_vertex_manager->InvalidatePipelineObject();
-    g_vertex_manager->NotifyCustomShaderCacheOfHostChange(new_host_config);
-    g_shader_cache->SetHostConfig(new_host_config);
-    g_shader_cache->Reload();
+    g_shader_cache->Reload(new_host_config);
     g_framebuffer_manager->RecompileShaders();
   }
 

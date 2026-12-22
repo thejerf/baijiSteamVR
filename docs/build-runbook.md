@@ -122,6 +122,10 @@ performance overlays, and core-dump debugging:
   read-only SDK mount, which Podman/runc cannot create on some systems.
 - Debug symbols are off by default. Prefix the build command with `DEBUG_SYMBOLS=1` to
   include them in both Baiji and the bundled libevdev build.
+- OpenXR 1.1.57 and fmt 12.0.0 are used unpatched since the DolphinXR v0.6.5 merge.
+- Emulator data now installs to `share/baiji/Sys` (it was `share/baiji/sys`). A Frame that had an
+  older build keeps the unused lowercase folder, because deployment removes nothing. The older
+  `baiji-known-good` binary still reads it, so leave it in place.
 - `scripts/fix-submodules.sh` is for a fresh checkout only. Review its actions before
   running it, especially when any submodule worktree is modified.
 - Preserve local changes in OpenXR, Qt, and fmt submodules; do not reset them.

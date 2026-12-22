@@ -55,6 +55,8 @@ add_library(videocommon
   CPUCull.cpp
   CPUCull.h
   CPUCullImpl.h
+  DrawDepth.cpp
+  DrawDepth.h
   DriverDetails.cpp
   DriverDetails.h
   EFBInterface.cpp
@@ -75,7 +77,13 @@ add_library(videocommon
   GeometryShaderGen.cpp
   GeometryShaderGen.h
   GeometryShaderManager.cpp
+  GPUDeviceLost.cpp
+  GPUDeviceLost.h
   GeometryShaderManager.h
+  GPUFifoDiagnostics.cpp
+  GPUFifoDiagnostics.h
+  GPUWaitStats.cpp
+  GPUWaitStats.h
   GraphicsModSystem/Config/GraphicsMod.cpp
   GraphicsModSystem/Config/GraphicsMod.h
   GraphicsModSystem/Config/GraphicsModAsset.cpp
@@ -101,8 +109,6 @@ add_library(videocommon
   GraphicsModSystem/Runtime/Actions/SkipAction.h
   GraphicsModSystem/Runtime/CustomPipeline.cpp
   GraphicsModSystem/Runtime/CustomPipeline.h
-  GraphicsModSystem/Runtime/CustomShaderCache.cpp
-  GraphicsModSystem/Runtime/CustomShaderCache.h
   GraphicsModSystem/Runtime/FBInfo.cpp
   GraphicsModSystem/Runtime/FBInfo.h
   GraphicsModSystem/Runtime/GraphicsModAction.h
@@ -127,6 +133,8 @@ add_library(videocommon
   NetPlayGolfUI.h
   OnScreenDisplay.cpp
   OnScreenDisplay.h
+  ImGuiRenderer.cpp
+  ImGuiRenderer.h
   OnScreenUI.cpp
   OnScreenUI.h
   OnScreenUIKeyMap.h
@@ -178,8 +186,6 @@ add_library(videocommon
   ShaderGenCommon.h
   HideObjectEngine.cpp
   HideObjectEngine.h
-  CullingCodeFinder.cpp
-  CullingCodeFinder.h
   ShaderHunter.cpp
   ShaderHunter.h
   TextureElementManager.cpp
@@ -240,8 +246,36 @@ add_library(videocommon
   VideoConfig.h
   VideoState.cpp
   VideoState.h
+  VR/CameraAnchorMath.cpp
+  VR/CameraAnchorMath.h
+  VR/CameraAnchorSource.cpp
+  VR/CameraAnchorSource.h
+  VR/CameraPitch.cpp
+  VR/CameraPitch.h
+  VR/CopiedPasses.cpp
+  VR/CopiedPasses.h
+  VR/FrameInterpolationMath.cpp
+  VR/FrameInterpolationMath.h
+  VR/InterpolationCameraSource.cpp
+  VR/InterpolationCameraSource.h
+  VR/InterpolationScopes.cpp
+  VR/InterpolationScopes.h
+  VR/OverrideSuppression.cpp
+  VR/OverrideSuppression.h
+  VR/PatchFlags.cpp
+  VR/PatchFlags.h
+  VR/PatchHides.cpp
+  VR/PatchHides.h
+  VR/ScreenTexGen.cpp
+  VR/ScreenTexGen.h
+  VR/SkyDetection.cpp
+  VR/SkyDetection.h
+  VR/SkyHorizon.cpp
+  VR/SkyHorizon.h
   VR/VRFrameRegion.cpp
   VR/VRFrameRegion.h
+  VR/XFBFrameTracker.cpp
+  VR/XFBFrameTracker.h
   Widescreen.cpp
   Widescreen.h
   XFMemory.cpp
@@ -312,11 +346,63 @@ endif()
 
 if(ENABLE_VR)
   target_sources(videocommon PRIVATE
+    VR/AgentCapture.cpp
+    VR/AgentCapture.h
+    VR/AgentVideoJobs.cpp
+    VR/AgentVideoJobs.h
+    VR/DisplayRefresh.cpp
+    VR/DisplayRefresh.h
+    VR/DrawPick.cpp
+    VR/DrawPick.h
+    VR/FrameInterpolation.cpp
+    VR/FrameInterpolation.h
+    VR/VRLaser.cpp
+    VR/VRLaser.h
     VR/OpenXRManager.cpp
     VR/OpenXRManager.h
+    VR/TrackedViews.cpp
+    VR/TrackedViews.h
+    VR/VRAlerts.cpp
+    VR/VRAlerts.h
+    VR/VRMenu.cpp
+    VR/VRMenu.h
+    VR/VRStartFailure.cpp
+    VR/VRStartFailure.h
+    VR/VRMenuActions.cpp
+    VR/VRMenuActions.h
+    VR/VRMenuTabAudio.cpp
+    VR/VRMenuTabControls.cpp
+    VR/VRMenuTabGraphics.cpp
+    VR/VRMenuTabMain.cpp
+    VR/VRMenuPatches.cpp
+    VR/VRMenuPatches.h
+    VR/VRMenuTabOverrides.cpp
+    VR/VRMenuTabs.h
+    VR/VRMenuTabSavestates.cpp
+    VR/VRMenuTabStats.cpp
+    VR/VRMenuTabVR.cpp
+    VR/VRMenuWidgets.cpp
+    VR/VRMenuWidgets.h
+    VR/VRPanelHandle.cpp
+    VR/VRPanelHandle.h
+    VR/VRPanelMath.h
+    VR/VRTextInput.cpp
+    VR/VRTextInput.h
+    VR/VRVideoRecorder.cpp
+    VR/VRVideoRecorder.h
   )
+  # Agent jobs report errors with C++ exceptions (see Core/AgentServer in Core/CMakeLists.txt).
+  if(NOT MSVC)
+    set_source_files_properties(VR/AgentVideoJobs.cpp PROPERTIES COMPILE_OPTIONS -fexceptions)
+  endif()
   # Expose the OpenXR headers to all targets that depend on videocommon.
   target_include_directories(videocommon PUBLIC "${CMAKE_SOURCE_DIR}/Externals/OpenXR/include")
+endif()
+
+if(ENABLE_VR AND ANDROID)
+  # The VR menu's recorder: MediaCodec/MediaMuxer, and its MediaStore output through
+  # androidcommon.
+  target_link_libraries(videocommon PRIVATE androidcommon mediandk)
 endif()
 
 if(ENABLE_VR AND WIN32)

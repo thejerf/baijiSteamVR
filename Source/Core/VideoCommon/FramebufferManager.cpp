@@ -3,12 +3,17 @@
 
 #include "VideoCommon/FramebufferManager.h"
 
+#include <algorithm>
+#include <cstring>
 #include <fmt/format.h>
 #include <memory>
+#include <string>
+#include <utility>
 
 #include "Common/ChunkFile.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
+#include "Common/Timer.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/System.h"
 #include "VideoCommon/AbstractFramebuffer.h"
@@ -20,19 +25,29 @@
 #include "VideoCommon/BPFunctions.h"
 #include "VideoCommon/DriverDetails.h"
 #include "VideoCommon/FramebufferShaderGen.h"
+#include "VideoCommon/GPUWaitStats.h"
 #include "VideoCommon/PixelShaderManager.h"
 #include "VideoCommon/Present.h"
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VideoCommon.h"
 #include "VideoCommon/VideoConfig.h"
+#ifdef ENABLE_VR
+#include "VideoCommon/VR/FrameInterpolation.h"
+#endif
 
 // Maximum number of pixels poked in one batch * 6
 constexpr size_t MAX_POKE_VERTICES = 32768;
+
+// Non-blocking EFB access: the oldest snapshot a peek may be answered from. Far above its normal
+// age (a frame or two); it only matters when no readback completes at all, e.g. a game polling
+// the EFB while nothing submits the copy, where waiting is what lets the answer change.
+constexpr u64 MAX_EFB_SNAPSHOT_AGE_US = 100'000;
 
 std::unique_ptr<FramebufferManager> g_framebuffer_manager;
 
 FramebufferManager::FramebufferManager() : m_prev_efb_format(PixelFormat::INVALID_FMT)
 {
+  VideoCommon::GPUWaitStats::Reset();
 }
 
 FramebufferManager::~FramebufferManager()
@@ -99,16 +114,49 @@ void FramebufferManager::FlushPendingVRClearEFB()
   if (!m_vr_efb_clear_pending)
     return;
   m_vr_efb_clear_pending = false;
-  // Same policy gates as the old per-present call site in Presenter.
-  if (g_ActiveConfig.stereo_mode != StereoMode::OpenXR || g_ActiveConfig.vr_dont_clear_screen)
+  if (!WillRunVRClearEFB())
+  {
+    FlushDeferredEFBOps();
     return;
+  }
+  // The VR clear below overwrites every EFB attachment, so the game clears and format conversions
+  // held back since the XFB copy would only be overwritten.
+  for (const DeferredEFBOp& op : m_deferred_efb_ops)
+    m_reinterprets_dropped += op.reinterpret ? 1 : 0;
+  m_deferred_efb_ops.clear();
   ClearEFBForOpenXR();
+}
+
+// Same policy gates as the old per-present call site in Presenter.
+bool FramebufferManager::WillRunVRClearEFB() const
+{
+  return g_ActiveConfig.stereo_mode == StereoMode::OpenXR && !g_ActiveConfig.vr_dont_clear_screen;
+}
+
+void FramebufferManager::FlushDeferredEFBOps()
+{
+  if (m_deferred_efb_ops.empty())
+    return;
+  std::vector<DeferredEFBOp> ops;
+  ops.swap(m_deferred_efb_ops);
+  for (const DeferredEFBOp& op : ops)
+  {
+    if (op.reinterpret)
+      ReinterpretPixelDataNow(op.convtype);
+    else
+      ClearEFBNow(op.clear);
+  }
 }
 
 void FramebufferManager::RecreateEFBFramebuffer(int efb_scale)
 {
+  FlushDeferredEFBOps();
   FlushEFBPokes();
   InvalidatePeekCache(true);
+#ifdef ENABLE_VR
+  // Retained frames were drawn at the old size (their viewports are in its pixels).
+  VR::FrameInterpolation::DropFrames("EFB recreated");
+#endif
 
   DestroyReadbackFramebuffer();
   DestroyEFBFramebuffer();
@@ -190,9 +238,9 @@ FramebufferState FramebufferManager::GetEFBFramebufferState(bool with_coverage) 
   // the EFB must use a multiview-compatible render pass. The actual capability check
   // happens backend-side; this flag merely propagates intent through pipeline config.
   ret.multiview = (m_efb_color_texture->GetLayers() == 2 && ret.samples == 1 &&
-                   g_ActiveConfig.stereo_mode == StereoMode::OpenXR &&
-                   g_ActiveConfig.vr_use_vulkan_multiview &&
-                   g_backend_info.bSupportsMultiview) ? 1u : 0u;
+                   g_ActiveConfig.UseStereoMultiview()) ?
+                      1u :
+                      0u;
   // EFB foveation (Vulkan VR): pipelines must target the fragment-density-map render
   // pass the backend gave the EFB framebuffer. Latched, so always consistent with it.
   ret.fragment_density_map = IsEFBFoveated() ? 1u : 0u;
@@ -314,6 +362,10 @@ bool FramebufferManager::CreateEFBFramebuffer(int efb_scale)
   if (!m_efb_framebuffer || !m_efb_convert_framebuffer)
     return false;
 
+  INFO_LOG_FMT(VIDEO, "EFB created: {}x{}, {} layer(s), stereo_mode={}, multiview={}", width,
+               height, efb_color_texture_config.layers,
+               static_cast<int>(g_ActiveConfig.stereo_mode),
+               GetEFBFramebufferState().multiview != 0);
   INFO_LOG_FMT(VIDEO,
                "VR passthrough at EFB creation: enabled={} (config={} stereo_openxr={} "
                "coverage_support={} sample_counts={:#x} msaa={})",
@@ -417,6 +469,7 @@ bool FramebufferManager::CreateEFBFramebuffer(int efb_scale)
 
 void FramebufferManager::DestroyEFBFramebuffer()
 {
+  DestroyDrawIdResources();
   m_efb_framebuffer.reset();
   m_efb_convert_framebuffer.reset();
   m_efb_framebuffer_with_coverage.reset();
@@ -456,20 +509,249 @@ void FramebufferManager::ClearEFBForOpenXR()
   // (D3D11/D3D12, and GL in VR) store it as 0.0. Hardcoding 0.0 filled the Vulkan depth
   // buffer with *near*, so every depth-tested draw of the frame failed the test and only
   // depth-test-disabled 2D/HUD content survived.
-  g_gfx->SetAndClearFramebuffer(m_efb_framebuffer.get(), {0.f, 0.f, 0.f, 0.f},
-                                g_backend_info.bSupportsReversedDepthRange ? 1.0f : 0.0f);
+  // Far is the game's own far value, 0xFFFFFF, as ClearRegion stores it: an EFB depth copy turns
+  // exactly 1.0 into 0x1000000, which wraps to 0, the near plane (Wii Sports Resort's see-through
+  // Mii depth-tests against such a copy and darkened everything the game's camera did not see).
+  constexpr float game_far = 16777215.0f / 16777216.0f;
+  const float far_depth = g_backend_info.bSupportsReversedDepthRange ? game_far : 1.0f - game_far;
+#ifdef ENABLE_VR
+  VR::FrameInterpolation::RecordFullClear(far_depth);
+#endif
+  if (m_draw_id_frame && EnsureDrawIdResources())
+  {
+    // Draw-ID frame: the colour is frozen; the IDs start empty and the depth far.
+    g_gfx->SetAndClearFramebuffer(m_efb_draw_id_framebuffer.get(), {0.f, 0.f, 0.f, 0.f}, far_depth);
+    m_draw_id_cleared = true;
+    return;
+  }
+  if (!HasEFBCoverage())
+  {
+    g_gfx->SetAndClearFramebuffer(m_efb_framebuffer.get(), {0.f, 0.f, 0.f, 0.f}, far_depth);
+    return;
+  }
+
+  // Clear through the with-coverage framebuffer the frame's GX draws use, so they continue
+  // this render pass. A separate coverage pass and a switch back would make a tiler store and
+  // reload the whole EFB every frame. The clear color also sets coverage to 0 (unrendered).
+  g_gfx->SetAndClearFramebuffer(m_efb_framebuffer_with_coverage.get(), {0.f, 0.f, 0.f, 0.f},
+                                far_depth);
+  if (!g_ActiveConfig.vr_passthrough_remove_black_bg &&
+      !g_gfx->ClearAdditionalColorAttachments(m_efb_framebuffer_with_coverage->GetRect(),
+                                              0x00FF0000u))
+  {
+    BindEFBCoverageFramebuffer();
+    g_gfx->ClearRegion(m_efb_coverage_framebuffer->GetRect(), true, true, false, 0x00FF0000u, 0);
+    BindEFBFramebufferWithCoverage();
+  }
+}
+
+void FramebufferManager::BeginDrawIdFrame()
+{
+  m_draw_id_frame = true;
+  m_draw_id_cleared = false;
+}
+
+void FramebufferManager::EndDrawIdFrame()
+{
+  m_draw_id_frame = false;
+}
+
+bool FramebufferManager::EnsureDrawIdResources()
+{
+  if (m_efb_draw_id_texture)
+    return true;
+
+  const u32 width = GetEFBWidth();
+  const u32 height = GetEFBHeight();
+  const u32 layers = std::min<u32>(GetEFBLayers(), static_cast<u32>(m_efb_draw_id_readback.size()));
+  m_efb_draw_id_texture =
+      g_gfx->CreateTexture(GetEFBColorTextureConfig(width, height), "EFB draw ID texture");
+  if (!m_efb_draw_id_texture)
+  {
+    DestroyDrawIdResources();
+    return false;
+  }
+  m_efb_draw_id_framebuffer =
+      g_gfx->CreateFramebuffer(m_efb_draw_id_texture.get(), m_efb_depth_texture.get());
+  bool ok = m_efb_draw_id_framebuffer != nullptr;
   if (HasEFBCoverage())
   {
-    const u32 coverage_color =
-        g_ActiveConfig.vr_passthrough_remove_black_bg ? 0x00000000u : 0x00FF0000u;
-    BindEFBCoverageFramebuffer();
-    g_gfx->ClearRegion(m_efb_coverage_framebuffer->GetRect(), true, true, false, coverage_color, 0);
+    // The GX pipelines target the EFB's with-coverage attachment layout (GetGXPipelineConfig);
+    // the draw-ID pipelines write-mask that attachment, so the coverage stays as it was.
+    m_efb_draw_id_framebuffer_with_coverage = g_gfx->CreateFramebuffer(
+        m_efb_draw_id_texture.get(), m_efb_depth_texture.get(), {m_efb_coverage_texture.get()});
+    ok = ok && m_efb_draw_id_framebuffer_with_coverage != nullptr;
   }
-  BindEFBFramebuffer();
+  for (u32 layer = 0; layer < layers; ++layer)
+  {
+    m_efb_draw_id_readback[layer] = g_gfx->CreateStagingTexture(
+        StagingTextureType::Readback, TextureConfig(width, height, 1, 1, 1, GetEFBColorFormat(), 0,
+                                                    AbstractTextureType::Texture_2DArray));
+    ok = ok && m_efb_draw_id_readback[layer] != nullptr;
+  }
+  if (IsEFBMultisampled())
+  {
+    // A readback cannot read a multisampled texture: the first sample of each texel is copied
+    // into a single-sample one (a resolve would average the IDs along the edges).
+    m_efb_draw_id_resolve_texture = g_gfx->CreateTexture(
+        TextureConfig(width, height, 1, GetEFBLayers(), 1, GetEFBColorFormat(),
+                      AbstractTextureFlag_RenderTarget, AbstractTextureType::Texture_2DArray),
+        "EFB draw ID resolve texture");
+    if (m_efb_draw_id_resolve_texture)
+    {
+      m_efb_draw_id_resolve_framebuffer =
+          g_gfx->CreateFramebuffer(m_efb_draw_id_resolve_texture.get(), nullptr);
+    }
+    const auto shader = g_gfx->CreateShaderFromSource(
+        ShaderStage::Pixel, FramebufferShaderGen::GenerateFirstSamplePixelShader(), nullptr,
+        "Draw ID first sample pixel shader");
+    if (shader)
+    {
+      AbstractPipelineConfig config = {};
+      config.vertex_shader = g_shader_cache->GetTextureCopyVertexShader();
+      config.geometry_shader =
+          IsEFBStereo() ? g_shader_cache->GetTexcoordGeometryShader() : nullptr;
+      config.pixel_shader = shader.get();
+      config.rasterization_state =
+          RenderState::GetNoCullRasterizationState(PrimitiveType::Triangles);
+      config.depth_state = RenderState::GetNoDepthTestingDepthState();
+      config.blending_state = RenderState::GetNoBlendingBlendState();
+      config.framebuffer_state = RenderState::GetColorFramebufferState(GetEFBColorFormat());
+      config.usage = AbstractPipelineUsage::Utility;
+      m_efb_draw_id_resolve_pipeline = g_gfx->CreatePipeline(config);
+    }
+    ok = ok && m_efb_draw_id_resolve_texture && m_efb_draw_id_resolve_framebuffer &&
+         m_efb_draw_id_resolve_pipeline;
+  }
+  if (!ok)
+  {
+    ERROR_LOG_FMT(VIDEO, "Failed to create the draw-ID pass resources");
+    DestroyDrawIdResources();
+    return false;
+  }
+  return true;
+}
+
+void FramebufferManager::DestroyDrawIdResources()
+{
+  m_efb_draw_id_resolve_pipeline.reset();
+  m_efb_draw_id_resolve_framebuffer.reset();
+  m_efb_draw_id_resolve_texture.reset();
+  m_efb_draw_id_framebuffer_with_coverage.reset();
+  m_efb_draw_id_framebuffer.reset();
+  m_efb_draw_id_texture.reset();
+  for (auto& readback : m_efb_draw_id_readback)
+    readback.reset();
+  m_draw_id_frame = false;
+  m_draw_id_cleared = false;
+  m_draw_id_readback_queued = false;
+}
+
+bool FramebufferManager::BindEFBDrawIdFramebuffer()
+{
+  if (!m_draw_id_frame || !EnsureDrawIdResources())
+    return false;
+  if (!m_draw_id_cleared)
+  {
+    // The frame starts from no draw (a colour clear of the game's, if it made one, also did
+    // this).
+    g_gfx->SetFramebuffer(m_efb_draw_id_framebuffer.get());
+    g_gfx->ClearRegion(m_efb_draw_id_framebuffer->GetRect(), true, true, false, 0, 0);
+    m_draw_id_cleared = true;
+  }
+  g_gfx->SetFramebuffer(HasEFBCoverage() ? m_efb_draw_id_framebuffer_with_coverage.get() :
+                                           m_efb_draw_id_framebuffer.get());
+  return true;
+}
+
+bool FramebufferManager::QueueDrawIdReadback()
+{
+  if (!m_efb_draw_id_texture)
+    return false;
+  if (!m_draw_id_cleared)
+  {
+    // No draw and no clear touched it this frame: it holds the last pass's IDs.
+    g_gfx->SetFramebuffer(m_efb_draw_id_framebuffer.get());
+    g_gfx->ClearRegion(m_efb_draw_id_framebuffer->GetRect(), true, true, false, 0, 0);
+    m_draw_id_cleared = true;
+  }
+  AbstractTexture* source = m_efb_draw_id_texture.get();
+  const MathUtil::Rectangle<int> rect = source->GetRect();
+  if (IsEFBMultisampled())
+  {
+    g_gfx->BeginUtilityDrawing();
+    m_efb_draw_id_texture->FinishedRendering();
+    g_gfx->SetAndDiscardFramebuffer(m_efb_draw_id_resolve_framebuffer.get());
+    g_gfx->SetPipeline(m_efb_draw_id_resolve_pipeline.get());
+    g_gfx->SetTexture(0, m_efb_draw_id_texture.get());
+    g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
+    g_gfx->SetViewportAndScissor(rect);
+    g_gfx->Draw(0, 3);
+    m_efb_draw_id_resolve_texture->FinishedRendering();
+    g_gfx->EndUtilityDrawing();
+    source = m_efb_draw_id_resolve_texture.get();
+  }
+  else
+  {
+    m_efb_draw_id_texture->FinishedRendering();
+  }
+  for (u32 layer = 0; layer < GetDrawIdReadbackLayers(); ++layer)
+    m_efb_draw_id_readback[layer]->CopyFromTexture(source, rect, layer, 0, rect);
+  m_draw_id_readback_queued = true;
+  return true;
+}
+
+u32 FramebufferManager::GetDrawIdReadbackLayers() const
+{
+  if (!m_efb_draw_id_texture)
+    return 0;
+  return std::min<u32>(GetEFBLayers(), static_cast<u32>(m_efb_draw_id_readback.size()));
+}
+
+bool FramebufferManager::IsDrawIdReadbackReady(bool wait)
+{
+  if (!m_draw_id_readback_queued)
+    return false;
+  bool ready = true;
+  for (u32 layer = 0; layer < GetDrawIdReadbackLayers(); ++layer)
+  {
+    AbstractStagingTexture* readback = m_efb_draw_id_readback[layer].get();
+    if (wait)
+    {
+      readback->Flush();
+      continue;
+    }
+    if (readback->TryFlush())
+      continue;
+    if (!readback->IsCopySubmitted())
+      g_gfx->Flush();
+    ready = false;
+  }
+  return ready;
+}
+
+bool FramebufferManager::MapDrawIdReadback(u32 layer, const u8** data, size_t* stride)
+{
+  if (!m_draw_id_readback_queued || layer >= GetDrawIdReadbackLayers())
+    return false;
+  AbstractStagingTexture* readback = m_efb_draw_id_readback[layer].get();
+  if (!readback->Map())
+    return false;
+  *data = reinterpret_cast<const u8*>(readback->GetMappedPointer());
+  *stride = readback->GetMappedStride();
+  return true;
+}
+
+void FramebufferManager::UnmapDrawIdReadback(u32 layer)
+{
+  if (layer < GetDrawIdReadbackLayers())
+    m_efb_draw_id_readback[layer]->Unmap();
 }
 
 AbstractTexture* FramebufferManager::ResolveEFBColorTexture(const MathUtil::Rectangle<int>& region)
 {
+  FlushDeferredEFBOps();
+
   // Return the normal EFB texture if multisampling is off.
   if (!IsEFBMultisampled())
     return m_efb_color_texture.get();
@@ -507,6 +789,7 @@ AbstractTexture* FramebufferManager::ResolveEFBColorTexture(const MathUtil::Rect
 AbstractTexture*
 FramebufferManager::ResolveEFBCoverageTexture(const MathUtil::Rectangle<int>& region)
 {
+  FlushDeferredEFBOps();
   if (!HasEFBCoverage())
     return nullptr;
   if (!IsEFBMultisampled())
@@ -526,6 +809,7 @@ FramebufferManager::ResolveEFBCoverageTexture(const MathUtil::Rectangle<int>& re
 AbstractTexture* FramebufferManager::ResolveEFBDepthTexture(const MathUtil::Rectangle<int>& region,
                                                             bool force_r32f)
 {
+  FlushDeferredEFBOps();
   if (!IsEFBMultisampled() &&
       (!force_r32f || m_efb_depth_texture->GetFormat() == AbstractTextureFormat::D32F))
   {
@@ -551,10 +835,67 @@ AbstractTexture* FramebufferManager::ResolveEFBDepthTexture(const MathUtil::Rect
   return m_efb_depth_resolve_texture.get();
 }
 
+static bool AreInverseReinterprets(EFBReinterpretType a, EFBReinterpretType b)
+{
+  // RGB8 and RGBA6 are both 24 bits a pixel and the conversions between them are exact inverses
+  // (6-bit values survive the RGBA8 storage), so converting there and back changes nothing.
+  return (a == EFBReinterpretType::RGB8ToRGBA6 && b == EFBReinterpretType::RGBA6ToRGB8) ||
+         (a == EFBReinterpretType::RGBA6ToRGB8 && b == EFBReinterpretType::RGB8ToRGBA6);
+}
+
+static bool IsCopyReinterpret(EFBReinterpretType convtype)
+{
+  return convtype == EFBReinterpretType::RGB8ToRGB565 ||
+         convtype == EFBReinterpretType::RGBA6ToRGB565 ||
+         convtype == EFBReinterpretType::RGB565ToRGB8 ||
+         convtype == EFBReinterpretType::RGB565ToRGBA6;
+}
+
 bool FramebufferManager::ReinterpretPixelData(EFBReinterpretType convtype)
 {
   if (!m_format_conversion_pipelines[static_cast<u32>(convtype)])
     return false;
+  ++m_reinterprets_requested;
+
+  // The conversions to and from RGB565 copy the RGBA8 values as they are. Unless the copy
+  // averages the samples of a multisampled EFB, converting would change nothing.
+  if (IsCopyReinterpret(convtype) && (!IsEFBMultisampled() || g_ActiveConfig.bSSAA))
+  {
+    ++m_reinterprets_unchanged;
+    return true;
+  }
+
+  if (!g_ActiveConfig.VRSessionActive())
+  {
+    FlushDeferredEFBOps();
+    return ReinterpretPixelDataNow(convtype);
+  }
+
+  // VR: each conversion is a full-screen pass over the stereo EFB at the internal resolution, and
+  // games often change the format just before clearing the EFB, or change it back before
+  // drawing. Queue it; FlushDeferredEFBOps runs it when the EFB is next used.
+  if (!m_deferred_efb_ops.empty() && m_deferred_efb_ops.back().reinterpret &&
+      AreInverseReinterprets(m_deferred_efb_ops.back().convtype, convtype))
+  {
+    m_deferred_efb_ops.pop_back();
+    m_reinterprets_cancelled += 2;
+    return true;
+  }
+  // Pokes issued before the format change are converted with the rest of the EFB.
+  FlushEFBPokes();
+  // As the conversion would: values read back before it would be in the old format.
+  InvalidatePeekCache(true);
+  ClearEFBCacheSnapshot(m_efb_color_cache);
+  m_deferred_efb_ops.push_back({true, {}, convtype});
+  return true;
+}
+
+bool FramebufferManager::ReinterpretPixelDataNow(EFBReinterpretType convtype)
+{
+  ++m_reinterprets_run[static_cast<u32>(convtype)];
+#ifdef ENABLE_VR
+  VR::FrameInterpolation::RecordReinterpret(convtype);
+#endif
 
   // Draw to the secondary framebuffer.
   // We don't discard here because discarding the framebuffer also throws away the depth
@@ -574,6 +915,9 @@ bool FramebufferManager::ReinterpretPixelData(EFBReinterpretType convtype)
   std::swap(m_efb_framebuffer_with_coverage, m_efb_convert_framebuffer_with_coverage);
   g_gfx->EndUtilityDrawing();
   InvalidatePeekCache(true);
+  // Every color texel was re-encoded: a color snapshot taken before would hold values of the old
+  // pixel format. Depth is untouched.
+  ClearEFBCacheSnapshot(m_efb_color_cache);
   return true;
 }
 
@@ -656,13 +1000,28 @@ MathUtil::Rectangle<int> FramebufferManager::GetEFBCacheTileRect(u32 tile_index)
 
 u32 FramebufferManager::PeekEFBColor(u32 x, u32 y)
 {
+  using VideoCommon::GPUWaitStats::EFBRead;
+  VideoCommon::GPUWaitStats::ScopedReason wait_reason(VideoCommon::GPUWaitStats::Reason::EFBPeek);
+
   // The y coordinate here assumes upper-left origin, but the readback texture is lower-left in GL.
   if (g_backend_info.bUsesLowerLeftOrigin)
     y = EFB_HEIGHT - 1 - y;
 
+  u32 value;
   u32 tile_index;
-  if (!IsEFBCacheTilePresent(false, x, y, &tile_index))
+  const bool present = IsEFBCacheTilePresent(false, x, y, &tile_index);
+  if (UseNonBlockingEFBAccess())
+  {
+    PeekEFBCacheNonBlocking(false, x, y, tile_index, present, &value);
+    return value;
+  }
+
+  bool blocked = false;
+  if (!present)
+  {
     PopulateEFBCache(false, tile_index);
+    blocked = true;
+  }
 
   m_efb_color_cache.tiles[tile_index].frame_access_mask |= 1;
 
@@ -670,22 +1029,38 @@ u32 FramebufferManager::PeekEFBColor(u32 x, u32 y)
   {
     m_efb_color_cache.readback_texture->Flush();
     m_efb_color_cache.needs_flush = false;
+    blocked = true;
   }
 
-  u32 value;
   m_efb_color_cache.readback_texture->ReadTexel(x, y, &value);
+  VideoCommon::GPUWaitStats::RecordEFBRead(blocked ? EFBRead::Blocked : EFBRead::Fresh);
   return value;
 }
 
 float FramebufferManager::PeekEFBDepth(u32 x, u32 y)
 {
+  using VideoCommon::GPUWaitStats::EFBRead;
+  VideoCommon::GPUWaitStats::ScopedReason wait_reason(VideoCommon::GPUWaitStats::Reason::EFBPeek);
+
   // The y coordinate here assumes upper-left origin, but the readback texture is lower-left in GL.
   if (g_backend_info.bUsesLowerLeftOrigin)
     y = EFB_HEIGHT - 1 - y;
 
+  float value;
   u32 tile_index;
-  if (!IsEFBCacheTilePresent(true, x, y, &tile_index))
+  const bool present = IsEFBCacheTilePresent(true, x, y, &tile_index);
+  if (UseNonBlockingEFBAccess())
+  {
+    PeekEFBCacheNonBlocking(true, x, y, tile_index, present, &value);
+    return value;
+  }
+
+  bool blocked = false;
+  if (!present)
+  {
     PopulateEFBCache(true, tile_index);
+    blocked = true;
+  }
 
   m_efb_depth_cache.tiles[tile_index].frame_access_mask |= 1;
 
@@ -693,10 +1068,11 @@ float FramebufferManager::PeekEFBDepth(u32 x, u32 y)
   {
     m_efb_depth_cache.readback_texture->Flush();
     m_efb_depth_cache.needs_flush = false;
+    blocked = true;
   }
 
-  float value;
   m_efb_depth_cache.readback_texture->ReadTexel(x, y, &value);
+  VideoCommon::GPUWaitStats::RecordEFBRead(blocked ? EFBRead::Blocked : EFBRead::Fresh);
   return value;
 }
 
@@ -714,6 +1090,13 @@ void FramebufferManager::SetEFBCacheTileSize(u32 size)
 
 void FramebufferManager::RefreshPeekCache()
 {
+  const bool at_sync_point = std::exchange(m_peek_cache_sync_point, false);
+  if (UseNonBlockingEFBAccess())
+  {
+    RefreshPeekCacheNonBlocking(at_sync_point);
+    return;
+  }
+
   if (!m_efb_color_cache.needs_refresh && !m_efb_depth_cache.needs_refresh)
   {
     // The cache has already been refreshed.
@@ -746,6 +1129,11 @@ void FramebufferManager::RefreshPeekCache()
 
 void FramebufferManager::InvalidatePeekCache(bool forced)
 {
+  // Only the BP sync points (draw done, PE tokens) invalidate unforced, and each calls
+  // RefreshPeekCache() right after: mark that refresh as one taken at a sync point.
+  if (!forced)
+    m_peek_cache_sync_point = true;
+
   if (forced || m_efb_color_cache.out_of_date)
   {
     if (m_efb_color_cache.has_active_tiles)
@@ -760,6 +1148,7 @@ void FramebufferManager::InvalidatePeekCache(bool forced)
 
     m_efb_color_cache.has_active_tiles = false;
     m_efb_color_cache.out_of_date = false;
+    m_efb_color_cache.serving_skipped_refresh = false;
   }
   if (forced || m_efb_depth_cache.out_of_date)
   {
@@ -775,6 +1164,7 @@ void FramebufferManager::InvalidatePeekCache(bool forced)
 
     m_efb_depth_cache.has_active_tiles = false;
     m_efb_depth_cache.out_of_date = false;
+    m_efb_depth_cache.serving_skipped_refresh = false;
   }
 }
 
@@ -791,11 +1181,46 @@ void FramebufferManager::FlagPeekCacheAsOutOfDate()
 
 void FramebufferManager::EndOfFrame()
 {
+  // EFBReinterpret: what became of the format conversions, while a game changes formats.
+  if (++m_reinterpret_log_frames >= 300)
+  {
+    if (m_reinterprets_requested != 0)
+    {
+      static constexpr std::array<const char*, NUM_EFB_REINTERPRET_TYPES> names = {
+          "RGB8>RGB565", "RGB8>RGBA6", "RGBA6>RGB8", "RGBA6>RGB565", "RGB565>RGB8", "RGB565>RGBA6"};
+      std::string run;
+      for (u32 i = 0; i < NUM_EFB_REINTERPRET_TYPES; ++i)
+      {
+        if (m_reinterprets_run[i] != 0)
+          run += fmt::format(" {} {}", names[i], m_reinterprets_run[i]);
+      }
+      INFO_LOG_FMT(VIDEO,
+                   "EFBReinterpret: {} format changes in {} frames | unchanged data {}, dropped by "
+                   "a clear {}, cancelled by the reverse change {} | run:{}",
+                   m_reinterprets_requested, m_reinterpret_log_frames, m_reinterprets_unchanged,
+                   m_reinterprets_dropped, m_reinterprets_cancelled, run.empty() ? " none" : run);
+    }
+    m_reinterprets_requested = 0;
+    m_reinterprets_run = {};
+    m_reinterprets_unchanged = 0;
+    m_reinterprets_dropped = 0;
+    m_reinterprets_cancelled = 0;
+    m_reinterpret_log_frames = 0;
+  }
+
   for (u32 i = 0; i < m_efb_color_cache.tiles.size(); i++)
   {
     m_efb_color_cache.tiles[i].frame_access_mask <<= 1;
     m_efb_depth_cache.tiles[i].frame_access_mask <<= 1;
+    // Snapshot data of a tile nobody read for 8 frames is too old to ever answer a peek.
+    if (m_efb_color_cache.tiles[i].frame_access_mask == 0)
+      m_efb_color_cache.snapshot_tiles[i] = 0;
+    if (m_efb_depth_cache.tiles[i].frame_access_mask == 0)
+      m_efb_depth_cache.snapshot_tiles[i] = 0;
   }
+  m_efb_cache_frame++;
+
+  VideoCommon::GPUWaitStats::OnFrameEnd();
 }
 
 bool FramebufferManager::CompileReadbackPipelines()
@@ -971,6 +1396,15 @@ bool FramebufferManager::CreateReadbackFramebuffer()
   std::ranges::fill(m_efb_color_cache.tiles, EFBCacheTile{false, 0});
   m_efb_depth_cache.tiles.resize(total_tiles);
   std::ranges::fill(m_efb_depth_cache.tiles, EFBCacheTile{false, 0});
+  for (EFBCacheData* data : {&m_efb_color_cache, &m_efb_depth_cache})
+  {
+    // The snapshot itself is allocated on first use (non-blocking EFB access only).
+    data->snapshot.clear();
+    data->snapshot_tiles.assign(total_tiles, u8{0});
+    data->snapshot_tile_time_us.assign(total_tiles, 0);
+    data->populated_tiles.assign(total_tiles, false);
+    data->serving_skipped_refresh = false;
+  }
 
   return true;
 }
@@ -983,6 +1417,7 @@ void FramebufferManager::DestroyReadbackFramebuffer()
     data.texture.reset();
     data.needs_refresh = false;
     data.has_active_tiles = false;
+    ClearEFBCacheSnapshot(data);
   };
   DestroyCache(m_efb_color_cache);
   DestroyCache(m_efb_depth_cache);
@@ -1045,14 +1480,24 @@ void FramebufferManager::PopulateEFBCache(bool depth, u32 tile_index, bool async
     data.readback_texture->CopyFromTexture(src_texture, rect, 0, 0, rect);
   }
 
+  VideoCommon::GPUWaitStats::RecordEFBPopulate();
+  if (m_efb_nonblocking)
+    data.populated_tiles[tile_index] = true;
+
   // Wait until the copy is complete.
   if (!async)
   {
     data.readback_texture->Flush();
     data.needs_flush = false;
+    // The wait covered every copy recorded before this one as well.
+    if (m_efb_nonblocking)
+      PromoteReadback(data);
   }
   else
   {
+    // The readback in flight is aged from its oldest copy (see CanQueueReadback).
+    if (m_efb_nonblocking && !data.needs_flush)
+      data.pending_frame = m_efb_cache_frame;
     data.needs_flush = true;
   }
   data.has_active_tiles = true;
@@ -1060,10 +1505,266 @@ void FramebufferManager::PopulateEFBCache(bool depth, u32 tile_index, bool async
   data.tiles[tile_index].present = true;
 }
 
+bool FramebufferManager::UseNonBlockingEFBAccess()
+{
+  const bool enabled = g_ActiveConfig.VRSessionActive() && g_ActiveConfig.vr_nonblocking_efb_access;
+  if (enabled != m_efb_nonblocking)
+  {
+    m_efb_nonblocking = enabled;
+    for (EFBCacheData* data : {&m_efb_color_cache, &m_efb_depth_cache})
+    {
+      ClearEFBCacheSnapshot(*data);
+      if (!enabled)
+      {
+        // About 1.35 MB per cache; only non-blocking reads use it.
+        data->snapshot.clear();
+        data->snapshot.shrink_to_fit();
+      }
+    }
+  }
+  return enabled;
+}
+
+bool FramebufferManager::FlushReadback(EFBCacheData& data, bool allow_blocking)
+{
+  if (!data.needs_flush)
+    return true;
+
+  if (!data.readback_texture->TryFlush())
+  {
+    if (!allow_blocking)
+      return false;
+    data.readback_texture->Flush();
+  }
+  data.needs_flush = false;
+  PromoteReadback(data);
+  return true;
+}
+
+void FramebufferManager::PromoteReadback(EFBCacheData& data)
+{
+  // Called with readback_texture flushed, so ReadTexels() does not wait.
+  const size_t texel_size = data.readback_texture->GetTexelSize();
+  const size_t snapshot_size = EFB_WIDTH * EFB_HEIGHT * texel_size;
+  if (data.snapshot.size() != snapshot_size)
+    data.snapshot.assign(snapshot_size, u8{0});
+  const u32 snapshot_stride = static_cast<u32>(EFB_WIDTH * texel_size);
+  const u64 now_us = Common::Timer::NowUs();
+  for (u32 i = 0; i < data.populated_tiles.size(); i++)
+  {
+    if (!data.populated_tiles[i])
+      continue;
+
+    const MathUtil::Rectangle<int> rect = GetEFBCacheTileRect(i);
+    u8* const dst =
+        data.snapshot.data() +
+        (static_cast<size_t>(rect.top) * EFB_WIDTH + static_cast<size_t>(rect.left)) * texel_size;
+    data.readback_texture->ReadTexels(rect, dst, snapshot_stride);
+    data.snapshot_tiles[i] = 1;
+    data.snapshot_tile_time_us[i] = now_us;
+    data.populated_tiles[i] = false;
+  }
+}
+
+bool FramebufferManager::CanQueueReadback(EFBCacheData& data)
+{
+  // A staging texture only tracks its newest copy, so every copy recorded on top of one in flight
+  // pushes its completion further out. Allow that within a frame, so each sync point still gets
+  // its own copy, but not on top of a readback recorded in an earlier frame: the GPU is then that
+  // far behind, and piling on could keep TryFlush() from ever succeeding.
+  return FlushReadback(data, false) || data.pending_frame == m_efb_cache_frame;
+}
+
+bool FramebufferManager::IsSnapshotUsable(const EFBCacheData& data, u32 tile_index) const
+{
+  return data.snapshot_tiles[tile_index] != 0 &&
+         Common::Timer::NowUs() - data.snapshot_tile_time_us[tile_index] < MAX_EFB_SNAPSHOT_AGE_US;
+}
+
+void FramebufferManager::ClearEFBCacheSnapshot(EFBCacheData& data)
+{
+  std::ranges::fill(data.snapshot_tiles, u8{0});
+  std::fill(data.populated_tiles.begin(), data.populated_tiles.end(), false);
+  data.serving_skipped_refresh = false;
+}
+
+void FramebufferManager::ReadSnapshotTexel(const EFBCacheData& data, u32 x, u32 y, void* out_ptr)
+{
+  const size_t texel_size = data.readback_texture->GetTexelSize();
+  std::memcpy(out_ptr, data.snapshot.data() + (static_cast<size_t>(y) * EFB_WIDTH + x) * texel_size,
+              texel_size);
+}
+
+// A CPU EFB read that does not wait for a readback still in flight on the GPU: it answers from the
+// snapshot of the last completed one instead. It still blocks when there is no snapshot (first
+// read of a tile, or one older than MAX_EFB_SNAPSHOT_AGE_US) and for a tile the cache does not
+// hold at all: that tile was drawn to since the last sync point (or never read), and the game may
+// be reading back what it just drew, so it gets the current value as always. x/y are in readback
+// texture space.
+void FramebufferManager::PeekEFBCacheNonBlocking(bool depth, u32 x, u32 y, u32 tile_index,
+                                                 bool present, void* out_ptr)
+{
+  using VideoCommon::GPUWaitStats::EFBRead;
+  EFBCacheData& data = depth ? m_efb_depth_cache : m_efb_color_cache;
+  data.tiles[tile_index].frame_access_mask |= 1;
+
+  EFBRead outcome;
+  bool from_snapshot = false;
+  if (present)
+  {
+    if (FlushReadback(data, false))
+    {
+      outcome = data.serving_skipped_refresh ? EFBRead::Stale : EFBRead::Fresh;
+    }
+    else if (IsSnapshotUsable(data, tile_index))
+    {
+      // Reading readback_texture now would wait for the copy in flight. When that copy does not
+      // cover this tile, the snapshot holds the same data as the texture.
+      from_snapshot = true;
+      outcome = (data.populated_tiles[tile_index] || data.serving_skipped_refresh) ?
+                    EFBRead::Stale :
+                    EFBRead::Fresh;
+    }
+    else
+    {
+      FlushReadback(data, true);
+      outcome = EFBRead::Blocked;
+    }
+  }
+  else
+  {
+    PopulateEFBCache(depth, tile_index);
+    outcome = EFBRead::Blocked;
+  }
+
+  if (from_snapshot)
+    ReadSnapshotTexel(data, x, y, out_ptr);
+  else
+    data.readback_texture->ReadTexel(x, y, out_ptr);
+  VideoCommon::GPUWaitStats::RecordEFBRead(outcome);
+}
+
+void FramebufferManager::PokeEFBCacheNonBlocking(EFBCacheData& data, u32 x, u32 y, u32 tile_index,
+                                                 bool present, const void* in_ptr)
+{
+  // Writing into readback_texture while a copy is in flight would wait for it, and a snapshot of
+  // the tile would be overwritten by that older copy when it is promoted. Pokes are rare, so drop
+  // the tile from the cache and the snapshot instead: the next read copies it again (blocking)
+  // and sees the poke, which PopulateEFBCache flushes to the EFB first.
+  if (present && FlushReadback(data, false))
+  {
+    data.readback_texture->WriteTexel(x, y, in_ptr);
+    return;
+  }
+  data.tiles[tile_index].present = false;
+  data.populated_tiles[tile_index] = false;
+  data.snapshot_tiles[tile_index] = 0;
+}
+
+void FramebufferManager::RefreshPeekCacheNonBlocking(bool at_sync_point)
+{
+  bool flush_command_buffer = false;
+
+  {
+    // TryFlush() only waits on backends that cannot query a copy's completion.
+    VideoCommon::GPUWaitStats::ScopedReason wait_reason(VideoCommon::GPUWaitStats::Reason::EFBPeek);
+    for (const bool depth : {false, true})
+    {
+      EFBCacheData& data = depth ? m_efb_depth_cache : m_efb_color_cache;
+      // Promote whatever finished here, at an idle moment, rather than inside a read.
+      FlushReadback(data, false);
+
+      // The FIFO-idle call lands anywhere in a frame's draw stream: a copy taken there could put
+      // a half-drawn frame into the snapshot. Leave it to the next sync point (or read).
+      if (!data.needs_refresh || !at_sync_point)
+        continue;
+      data.needs_refresh = false;
+
+      if (!CanQueueReadback(data))
+      {
+        SkipEFBCacheRefresh(data);
+        continue;
+      }
+
+      for (u32 i = 0; i < data.tiles.size(); i++)
+      {
+        if (data.tiles[i].frame_access_mask != 0 && !data.tiles[i].present)
+        {
+          PopulateEFBCache(depth, i, true);
+          flush_command_buffer = true;
+        }
+      }
+    }
+  }
+
+  if (flush_command_buffer)
+    g_gfx->Flush();
+}
+
+void FramebufferManager::SkipEFBCacheRefresh(EFBCacheData& data)
+{
+  // This sync point's EFB is not copied: an older sync point's readback is still in flight (see
+  // CanQueueReadback), and waiting for it is the stall this mode exists to remove. Keep answering
+  // from that readback, whose tiles count as present again, and flag the cache out of date so the
+  // next sync point refreshes it even if nothing is drawn before then.
+  for (u32 i = 0; i < data.tiles.size(); i++)
+  {
+    if (data.populated_tiles[i])
+      data.tiles[i].present = true;
+  }
+  data.has_active_tiles = true;
+  data.out_of_date = true;
+  data.serving_skipped_refresh = true;
+}
+
 void FramebufferManager::ClearEFB(const MathUtil::Rectangle<int>& rc, bool color_enable,
                                   bool alpha_enable, bool z_enable, u32 color, u32 z,
-                                  PixelFormat pixel_format)
+                                  PixelFormat pixel_format, bool from_texture_copy)
 {
+  DeferredEFBClear clear{rc, color_enable, alpha_enable, z_enable, color, z, pixel_format};
+  clear.from_texture_copy = from_texture_copy;
+  // Between an XFB copy and the next frame's first draw a VR clear is pending, and it overwrites
+  // every EFB attachment. A game clear issued there (typically the XFB copy's own clear, a
+  // full-screen masked draw at high IR) is only observable if the EFB is used before that draw,
+  // so hold it back; FlushDeferredEFBOps runs it on the paths that do use the EFB.
+  if (m_vr_efb_clear_pending && WillRunVRClearEFB())
+  {
+    // Pokes issued before the clear still land before it.
+    FlushEFBPokes();
+    FlagPeekCacheAsOutOfDate();
+    m_deferred_efb_ops.push_back({false, clear, {}});
+    return;
+  }
+
+  // Queued format conversions run before the clear, unless it overwrites every colour value they
+  // would produce: colour and alpha (forced on in formats without alpha) over the whole EFB.
+  const bool alpha_written = alpha_enable || pixel_format == PixelFormat::RGB565_Z16 ||
+                             pixel_format == PixelFormat::RGB8_Z24 ||
+                             pixel_format == PixelFormat::Z24;
+  const bool overwrites_color = color_enable && alpha_written && rc.left <= 0 && rc.top <= 0 &&
+                                rc.right >= static_cast<int>(EFB_WIDTH) &&
+                                rc.bottom >= static_cast<int>(EFB_HEIGHT);
+  const bool only_reinterprets = std::ranges::all_of(
+      m_deferred_efb_ops, [](const DeferredEFBOp& op) { return op.reinterpret; });
+  if (overwrites_color && only_reinterprets)
+  {
+    m_reinterprets_dropped += static_cast<u32>(m_deferred_efb_ops.size());
+    m_deferred_efb_ops.clear();
+  }
+  FlushDeferredEFBOps();
+  ClearEFBNow(clear);
+}
+
+void FramebufferManager::ClearEFBNow(const DeferredEFBClear& clear)
+{
+  const MathUtil::Rectangle<int>& rc = clear.rc;
+  bool color_enable = clear.color_enable;
+  bool alpha_enable = clear.alpha_enable;
+  const bool z_enable = clear.z_enable;
+  u32 color = clear.color;
+  const u32 z = clear.z;
+  const PixelFormat pixel_format = clear.pixel_format;
+
   FlushEFBPokes();
   FlagPeekCacheAsOutOfDate();
 
@@ -1085,15 +1786,37 @@ void FramebufferManager::ClearEFB(const MathUtil::Rectangle<int>& rc, bool color
     color &= 0x00FFFFFF;
   }
 
+#ifdef ENABLE_VR
+  VR::FrameInterpolation::RecordClear(target_rc, color_enable, alpha_enable, z_enable, color, z,
+                                      rc.left <= 0 && rc.top <= 0 &&
+                                          rc.right >= static_cast<int>(EFB_WIDTH) &&
+                                          rc.bottom >= static_cast<int>(EFB_HEIGHT));
+#endif
+
+  if (m_draw_id_frame && EnsureDrawIdResources())
+  {
+    // Draw-ID frame: a colour clear hides the draws before it, so it clears their IDs (the EFB
+    // colour is frozen); the depth clear applies as usual through the shared attachment.
+    g_gfx->SetFramebuffer(m_efb_draw_id_framebuffer.get());
+    g_gfx->ClearRegion(target_rc, color_enable, color_enable, z_enable, 0, z);
+    return;
+  }
+
   // Coverage is independent of guest EFB alpha. Game color clears cover their region;
   // depth-only and alpha-only clears leave coverage unchanged. With Remove Black EFB
   // Clears enabled, (near-)black color clears mark their region as unrendered instead,
   // so menus and skyless scenes (games clear fullscreen to black every frame) reveal
   // the passthrough. The low 3 bits per channel are ignored — they are lost to
   // RGBA6/RGB565 quantization anyway.
+  // A black clear made by a copy to a texture leaves the coverage as it is. Such a clear readies
+  // the EFB for a pass whose picture is copied out, and the game then draws its frame again,
+  // often from a copy made before the clear, which keeps the coverage (VertexManagerBase: 2D
+  // draws of EFB copies). Wii Sports Resort draws its player alone on black that way, and its
+  // whole frame became the camera feed. The frame's background is the XFB copy's clear.
   const bool has_coverage = HasEFBCoverage();
   const bool black_clear = g_ActiveConfig.vr_passthrough_remove_black_clears &&
                            (color & 0x00F8F8F8u) == 0;
+  const bool keeps_coverage = black_clear && clear.from_texture_copy && writes_visual_color;
   const u32 coverage_color = black_clear ? 0x00000000u : 0x00FF0000u;
 
   // Fast route: keep the whole clear inside the shared with-coverage render pass.
@@ -1102,7 +1825,8 @@ void FramebufferManager::ClearEFB(const MathUtil::Rectangle<int>& rc, bool color
   // real value. Only all-or-nothing color masks qualify — partial masks would take
   // ClearRegion's quad fallback, whose pipelines target the single-attachment layout
   // (as can MSAA on drivers with broken attachment clears, so MSAA keeps the old path).
-  if (has_coverage && color_enable == alpha_enable && !g_ActiveConfig.MultisamplingEnabled())
+  if (has_coverage && !keeps_coverage && color_enable == alpha_enable &&
+      !g_ActiveConfig.MultisamplingEnabled())
   {
     BindEFBFramebufferWithCoverage();
     g_gfx->ClearRegion(target_rc, color_enable, alpha_enable, z_enable, color, z);
@@ -1115,11 +1839,20 @@ void FramebufferManager::ClearEFB(const MathUtil::Rectangle<int>& rc, bool color
     }
     return;
   }
+  // A clear that keeps the coverage stays in that render pass too, when the backend can clear
+  // the EFB's own attachments alone.
+  if (has_coverage && keeps_coverage && color_enable == alpha_enable &&
+      !g_ActiveConfig.MultisamplingEnabled())
+  {
+    BindEFBFramebufferWithCoverage();
+    if (g_gfx->ClearRegionKeepingAdditionalAttachments(target_rc, color_enable, z_enable, color, z))
+      return;
+  }
 
   BindEFBFramebuffer();
   g_gfx->ClearRegion(target_rc, color_enable, alpha_enable, z_enable, color, z);
 
-  if (has_coverage && writes_visual_color)
+  if (has_coverage && writes_visual_color && !keeps_coverage)
   {
     BindEFBCoverageFramebuffer();
     g_gfx->ClearRegion(target_rc, true, true, false, coverage_color, 0);
@@ -1197,6 +1930,9 @@ AbstractPipeline* FramebufferManager::GetClearPipeline(bool colorEnable, bool al
 
 void FramebufferManager::PokeEFBColor(u32 x, u32 y, u32 color)
 {
+  // A poke lands after every clear and format conversion issued before it.
+  FlushDeferredEFBOps();
+
   // Flush if we exceeded the number of vertices per batch.
   if ((m_color_poke_vertices.size() + 6) > MAX_POKE_VERTICES)
     FlushEFBPokes();
@@ -1209,12 +1945,22 @@ void FramebufferManager::PokeEFBColor(u32 x, u32 y, u32 color)
 
   // Update the peek cache if it's valid, since we know the color of the pixel now.
   u32 tile_index;
-  if (IsEFBCacheTilePresent(false, x, y, &tile_index))
+  const bool present = IsEFBCacheTilePresent(false, x, y, &tile_index);
+  if (UseNonBlockingEFBAccess())
+  {
+    PokeEFBCacheNonBlocking(m_efb_color_cache, x, y, tile_index, present, &color);
+  }
+  else if (present)
+  {
+    VideoCommon::GPUWaitStats::ScopedReason wait_reason(VideoCommon::GPUWaitStats::Reason::EFBPeek);
     m_efb_color_cache.readback_texture->WriteTexel(x, y, &color);
+  }
 }
 
 void FramebufferManager::PokeEFBDepth(u32 x, u32 y, float depth)
 {
+  FlushDeferredEFBOps();
+
   // Flush if we exceeded the number of vertices per batch.
   if ((m_depth_poke_vertices.size() + 6) > MAX_POKE_VERTICES)
     FlushEFBPokes();
@@ -1227,8 +1973,16 @@ void FramebufferManager::PokeEFBDepth(u32 x, u32 y, float depth)
 
   // Update the peek cache if it's valid, since we know the color of the pixel now.
   u32 tile_index;
-  if (IsEFBCacheTilePresent(true, x, y, &tile_index))
+  const bool present = IsEFBCacheTilePresent(true, x, y, &tile_index);
+  if (UseNonBlockingEFBAccess())
+  {
+    PokeEFBCacheNonBlocking(m_efb_depth_cache, x, y, tile_index, present, &depth);
+  }
+  else if (present)
+  {
+    VideoCommon::GPUWaitStats::ScopedReason wait_reason(VideoCommon::GPUWaitStats::Reason::EFBPeek);
     m_efb_depth_cache.readback_texture->WriteTexel(x, y, &depth);
+  }
 }
 
 void FramebufferManager::CreatePokeVertices(std::vector<EFBPokeVertex>* destination_list, u32 x,
@@ -1261,6 +2015,11 @@ void FramebufferManager::CreatePokeVertices(std::vector<EFBPokeVertex>* destinat
 
 void FramebufferManager::FlushEFBPokes()
 {
+#ifdef ENABLE_VR
+  // Pixels the CPU wrote are not replayed: the frame cannot be drawn again.
+  if (!m_color_poke_vertices.empty() || !m_depth_poke_vertices.empty())
+    VR::FrameInterpolation::MarkFrameUnsafe(VR::FrameInterpolation::UnsafeReason::EFBPoke);
+#endif
   if (!m_color_poke_vertices.empty())
   {
     BindEFBFramebuffer();
@@ -1384,7 +2143,16 @@ void FramebufferManager::DestroyPokePipelines()
 
 void FramebufferManager::DoState(PointerWrap& p)
 {
+  FlushDeferredEFBOps();
   FlushEFBPokes();
+  // A loaded state is another moment of the game: never answer a read with data from before it.
+  if (p.IsReadMode())
+  {
+    ClearEFBCacheSnapshot(m_efb_color_cache);
+    ClearEFBCacheSnapshot(m_efb_depth_cache);
+    // The draw-ID pass of this frame, if any, is meaningless across the load.
+    m_draw_id_frame = false;
+  }
   p.Do(m_prev_efb_format);
 
   bool save_efb_state = Config::Get(Config::GFX_SAVE_TEXTURE_CACHE_TO_STATE);

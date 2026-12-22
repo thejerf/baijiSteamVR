@@ -9,6 +9,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/Logging/LogManager.h"
 #include "Common/MsgHandler.h"
+#include "Common/ScopeGuard.h"
 
 #include "VideoBackends/Vulkan/CommandBufferManager.h"
 #include "VideoBackends/Vulkan/ObjectCache.h"
@@ -16,6 +17,7 @@
 #include "VideoBackends/Vulkan/VKBoundingBox.h"
 #include "VideoBackends/Vulkan/VKGfx.h"
 #include "VideoBackends/Vulkan/VKPerfQuery.h"
+#include "VideoBackends/Vulkan/VKRecordingWorker.h"
 #include "VideoBackends/Vulkan/VKSwapChain.h"
 #include "VideoBackends/Vulkan/VKVertexManager.h"
 #include "VideoBackends/Vulkan/VulkanContext.h"
@@ -26,6 +28,7 @@
 #ifdef ENABLE_VR
 #include "VideoBackends/Vulkan/VulkanOpenXR.h"
 #include "VideoCommon/VR/OpenXRManager.h"
+#include "VideoCommon/VR/VRStartFailure.h"
 #endif
 
 #if defined(VK_USE_PLATFORM_METAL_EXT)
@@ -151,10 +154,19 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
   bool vr_extensions_queried = false;
   if (g_Config.VRSessionActive())
   {
+    VR::BeginVRStart();
     vr_extensions_queried = Vulkan::VulkanOpenXR::PreQueryVulkanExtensions(vr_ext_requirements);
     if (!vr_extensions_queried)
+    {
       WARN_LOG_FMT(VIDEO, "OpenXR: Pre-query of Vulkan extensions failed; VR will not work.");
+      VR::ReportVRStartFailure();
+    }
   }
+
+  // The pre-query published VR::g_openxr with a live XrInstance. A failed start must not leave it
+  // behind: the loader allows one XrInstance per process, so the next VR start could not create
+  // its own. The failures that call Shutdown() drop it there; this catches the earlier ones.
+  Common::ScopeGuard openxr_guard{[] { VR::g_openxr.reset(); }};
 
   // Reuse the device kept alive by the previous VR game. Only do so when it already has every
   // device extension this runtime requires: the OpenXR runtime can differ from the one the device
@@ -396,12 +408,15 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
                static_cast<int>(g_ActiveConfig.stereo_mode),
                g_ActiveConfig.VRSessionActive() ? "YES" : "NO",
                g_ActiveConfig.vr_flat_screen ? "YES" : "NO");
-  if (g_ActiveConfig.VRSessionActive())
+  // Only on the instance and device made with the runtime's extensions: a session on a device
+  // that lacks them crashes the runtime.
+  if (g_ActiveConfig.VRSessionActive() && vr_extensions_queried)
   {
     auto openxr = std::make_unique<Vulkan::VulkanOpenXR>();
     if (!openxr->Initialize())
     {
       WARN_LOG_FMT(VIDEO, "OpenXR initialization failed; continuing without VR.");
+      VR::ReportVRStartFailure();
     }
     else
     {
@@ -415,12 +430,23 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
   auto perf_query = std::make_unique<PerfQuery>();
   auto bounding_box = std::make_unique<VKBoundingBox>();
 
-  return InitializeShared(std::move(gfx), std::move(vertex_manager), std::move(perf_query),
-                          std::move(bounding_box));
+  if (!InitializeShared(std::move(gfx), std::move(vertex_manager), std::move(perf_query),
+                        std::move(bounding_box)))
+  {
+    return false;
+  }
+
+#ifdef ENABLE_VR
+  openxr_guard.Dismiss();
+#endif
+  return true;
 }
 
 void VideoBackend::Shutdown()
 {
+  // Nothing may still be recording into the command buffers torn down below.
+  Vulkan::DrainRecordingWorkerForDirectAccess();
+
 #ifdef ENABLE_VR
   // Whether VR actually ran this session. Captured before the OpenXR objects are torn down so the
   // persist decision below can tell a VR game stop from a plain non-VR shutdown.

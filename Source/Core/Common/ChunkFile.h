@@ -62,6 +62,9 @@ public:
   bool IsWriteMode() const { return m_mode == Mode::Write; }
   bool IsMeasureMode() const { return m_mode == Mode::Measure; }
   bool IsVerifyMode() const { return m_mode == Mode::Verify; }
+  // Whether the whole buffer has been used: an optional block at the end of a state can be
+  // skipped when the state was saved without it.
+  bool IsAtEnd() const { return *m_ptr_current >= m_ptr_end; }
 
   template <typename K, class V>
   void Do(std::map<K, V>& x)
@@ -288,7 +291,7 @@ public:
   }
 
   template <typename T>
-  void DoPointer(T*& x, T* const base)
+  bool DoPointer(T*& x, T* const base, size_t count)
   {
     // pointers can be more than 2^31 apart, but you're using this function wrong if you need that
     // much range
@@ -296,8 +299,23 @@ public:
     Do(offset);
     if (IsReadMode())
     {
+      if (offset < 0 || static_cast<size_t>(offset) > count)
+      {
+        SetMeasureMode();
+        return false;
+      }
       x = base + offset;
     }
+    return true;
+  }
+
+  bool DoPointer(void*& x, void* const base, size_t count)
+  {
+    auto* ptr = static_cast<u8*>(x);
+    if (!DoPointer(ptr, static_cast<u8*>(base), count))
+      return false;
+    x = ptr;
+    return true;
   }
 
   void DoMarker(const std::string& prevName, u32 arbitraryNumber = 0x42)

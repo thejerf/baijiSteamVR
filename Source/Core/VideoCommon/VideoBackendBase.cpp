@@ -53,6 +53,8 @@
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/FramebufferManager.h"
+#include "VideoCommon/GPUDeviceLost.h"
+#include "VideoCommon/GPUWaitStats.h"
 #include "VideoCommon/GeometryShaderManager.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModManager.h"
 #include "VideoCommon/HideObjectEngine.h"
@@ -72,6 +74,10 @@
 #include "VideoCommon/VideoState.h"
 #include "VideoCommon/Widescreen.h"
 #include "VideoCommon/XFStateManager.h"
+#ifdef ENABLE_VR
+#include "VideoCommon/VR/DisplayRefresh.h"
+#include "VideoCommon/VR/FrameInterpolation.h"
+#endif
 
 VideoBackendBase* g_video_backend = nullptr;
 
@@ -140,9 +146,20 @@ u32 VideoBackendBase::Video_GetQueryResult(PerfQueryType type)
   auto& system = Core::System::GetInstance();
   system.GetFifo().SyncGPU(Fifo::SyncGPUReason::PerfQuery);
 
-  if (!g_perf_query->IsFlushed())
+  const bool needed_flush = !g_perf_query->IsFlushed();
+  if (needed_flush && g_perf_query->UseNonBlockingResults())
   {
-    AsyncRequests::GetInstance()->PushBlockingEvent([] { g_perf_query->FlushResults(); });
+    AsyncRequests::GetInstance()->PushBlockingEvent(
+        [] { g_perf_query->PrepareNonBlockingResult(); });
+  }
+  else if (needed_flush)
+  {
+    AsyncRequests::GetInstance()->PushBlockingEvent([] {
+      // Runs on the video thread, where the backend records its wait for the query results.
+      VideoCommon::GPUWaitStats::ScopedReason wait_reason(
+          VideoCommon::GPUWaitStats::Reason::PerfQuery);
+      g_perf_query->FlushResults();
+    });
   }
 
   return g_perf_query->GetQueryResult(type);
@@ -212,19 +229,18 @@ const std::vector<std::unique_ptr<VideoBackendBase>>& VideoBackendBase::GetAvail
     backends.push_back(std::make_unique<DX11::VideoBackend>());
     backends.push_back(std::make_unique<DX12::VideoBackend>());
 #endif
-#ifdef HAS_OPENGL
-    backends.push_back(std::make_unique<OGL::VideoBackend>());
-#endif
 #ifdef HAS_VULKAN
-#if defined(__APPLE__) || (defined(__ANDROID__) && defined(ENABLE_VR)) || defined(BAIJI_STEAMVR)
-    // Emplace the Vulkan backend at the beginning so it takes precedence over OpenGL.
-    // On macOS, we prefer Vulkan over OpenGL due to OpenGL support being deprecated by Apple.
-    // On Android VR builds, Vulkan is the preferred default for the direct OpenXR swapchain
-    // path (GLES also supports it now, and remains selectable explicitly). BaijiSteamVR also
-    // defaults to Vulkan for its Steam Frame OpenXR presentation path.
-    backends.emplace(backends.begin(), std::make_unique<Vulkan::VideoBackend>());
-#else
     backends.push_back(std::make_unique<Vulkan::VideoBackend>());
+#endif
+#ifdef HAS_OPENGL
+#if defined(ANDROID) && !defined(ENABLE_VR)
+    // Emplace the OpenGL backend at the beginning so it takes precedence over Vulkan.
+    // On Android, we prefer OpenGL over Vulkan due to OpenGL supporting more features.
+    backends.emplace(backends.begin(), std::make_unique<OGL::VideoBackend>());
+#else
+    // DolphinXR: Android VR builds keep Vulkan as the default for the direct OpenXR swapchain
+    // path (GLES also supports it, and remains selectable explicitly).
+    backends.push_back(std::make_unique<OGL::VideoBackend>());
 #endif
 #endif
 #ifdef __APPLE__
@@ -264,6 +280,14 @@ void VideoBackendBase::PopulateBackendInfo(const WindowSystemInfo& wsi)
   // again would be unnecessary and could cause the UI thread to race with the GPU thread.
   if (!Core::IsUninitialized(Core::System::GetInstance()))
     return;
+
+#ifdef ENABLE_VR
+  // The window the game is about to be drawn into (frame interpolation on a monitor waits for
+  // its monitor's refresh rate).
+  VR::SetRenderSurface(wsi.render_surface);
+  // A new game starts VR again, whether or not the last one lost it.
+  SetVRStopped(false);
+#endif
 
   g_Config.Refresh();
   // Reset backend_info so if the backend forgets to initialize something it doesn't end up using
@@ -316,9 +340,19 @@ bool VideoBackendBase::InitializeShared(std::unique_ptr<AbstractGfx> gfx,
   memset(reinterpret_cast<u8*>(&g_main_cp_state), 0, sizeof(g_main_cp_state));
   memset(reinterpret_cast<u8*>(&g_preprocess_cp_state), 0, sizeof(g_preprocess_cp_state));
   s_tex_mem.fill(0);
+  VideoCommon::ResetGPUDeviceLost();
 
   // do not initialize again for the config window
   m_initialized = true;
+
+#ifdef ENABLE_VR
+  // A VR start that failed in the backend's Initialize (SetVRStopped) changes the active config
+  // the backend set before it: the EFB below must be made for the config the frames will use. The
+  // check after each frame would not see the change, the update at the end of this function
+  // having made it already. (OpenGL starts VR after this function: that check switches it.)
+  if (IsVRStopped())
+    UpdateActiveConfig();
+#endif
 
   g_gfx = std::move(gfx);
   g_vertex_manager = std::move(vertex_manager);
@@ -382,6 +416,10 @@ void VideoBackendBase::ShutdownShared()
   system.GetCustomResourceManager().Shutdown();
 
   g_frame_dumper.reset();
+#ifdef ENABLE_VR
+  // Holds texture cache entries and GPU textures of its own.
+  VR::FrameInterpolation::Shutdown();
+#endif
   g_presenter.reset();
 
   if (g_shader_cache)

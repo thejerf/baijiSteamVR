@@ -33,6 +33,10 @@
 #include "VideoCommon/VertexShaderManager.h"
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/XFMemory.h"
+#ifdef ENABLE_VR
+#include "VideoCommon/VR/AgentCapture.h"
+#include "VideoCommon/VR/FrameInterpolation.h"
+#endif
 
 namespace VertexLoaderManager
 {
@@ -92,25 +96,30 @@ void UpdateVertexArrayPointers()
   // Note: Only array bases 0 through 11 are used by the Vertex loaders.
   //       12 through 15 are used for loading data into xfmem.
   // We also only update the array base if the vertex description states we are going to use it.
-  // TODO: For memory safety, we need to check the sizes returned by GetSpanForAddress
   if (IsIndexed(g_main_cp_state.vtx_desc.low.Position))
   {
-    cached_arraybases[CPArray::Position] =
-        memory.GetSpanForAddress(g_main_cp_state.array_bases[CPArray::Position]).data();
+    u8* const base_pointer =
+        memory.GetPointerForRange(g_main_cp_state.array_bases[CPArray::Position], sizeof(u32));
+    if (base_pointer != nullptr)
+      cached_arraybases[CPArray::Position] = base_pointer;
   }
 
   if (IsIndexed(g_main_cp_state.vtx_desc.low.Normal))
   {
-    cached_arraybases[CPArray::Normal] =
-        memory.GetSpanForAddress(g_main_cp_state.array_bases[CPArray::Normal]).data();
+    u8* const base_pointer =
+        memory.GetPointerForRange(g_main_cp_state.array_bases[CPArray::Normal], sizeof(u32));
+    if (base_pointer != nullptr)
+      cached_arraybases[CPArray::Normal] = base_pointer;
   }
 
   for (u8 i = 0; i < g_main_cp_state.vtx_desc.low.Color.Size(); i++)
   {
     if (IsIndexed(g_main_cp_state.vtx_desc.low.Color[i]))
     {
-      cached_arraybases[CPArray::Color0 + i] =
-          memory.GetSpanForAddress(g_main_cp_state.array_bases[CPArray::Color0 + i]).data();
+      u8* const base_pointer =
+          memory.GetPointerForRange(g_main_cp_state.array_bases[CPArray::Color0 + i], sizeof(u32));
+      if (base_pointer != nullptr)
+        cached_arraybases[CPArray::Color0 + i] = base_pointer;
     }
   }
 
@@ -118,8 +127,10 @@ void UpdateVertexArrayPointers()
   {
     if (IsIndexed(g_main_cp_state.vtx_desc.high.TexCoord[i]))
     {
-      cached_arraybases[CPArray::TexCoord0 + i] =
-          memory.GetSpanForAddress(g_main_cp_state.array_bases[CPArray::TexCoord0 + i]).data();
+      u8* const base_pointer = memory.GetPointerForRange(
+          g_main_cp_state.array_bases[CPArray::TexCoord0 + i], sizeof(u32));
+      if (base_pointer != nullptr)
+        cached_arraybases[CPArray::TexCoord0 + i] = base_pointer;
     }
   }
 
@@ -405,7 +416,13 @@ int RunVertices(int vtx_attr_group, OpcodeDecoder::Primitive primitive, int coun
   {
     auto& hide_engine = HideObjectEngine::Engine::GetInstance();
     if (hide_engine.HasCodes() && hide_engine.ShouldHide(src))
+    {
+#ifdef ENABLE_VR
+      if (VR::AgentCapture::IsCapturing()) [[unlikely]]
+        VR::AgentCapture::CountHiddenBatch();
+#endif
       return size;
+    }
   }
 
   if constexpr (!IsPreprocess)
@@ -435,12 +452,12 @@ int RunVertices(int vtx_attr_group, OpcodeDecoder::Primitive primitive, int coun
 
     // CPUCull's performance increase comes from encoding fewer GPU commands, not sending less data
     // Therefore it's only useful to check if culling could remove a flush.
-    // Optional VR override can disable CPU-side culling in OpenXR mode.
-    const bool cpu_cull_allowed_in_vr =
-        !(g_ActiveConfig.stereo_mode == StereoMode::OpenXR && g_ActiveConfig.vr_disable_cpu_cull);
-    bool can_cpu_cull = g_ActiveConfig.bCPUCull && cpu_cull_allowed_in_vr &&
-                        primitive < OpcodeDecoder::Primitive::GX_DRAW_LINES &&
-                        !g_vertex_manager->HasSendableVertices();
+    // In VR this tests the head-following cone instead of the game's projection.
+    const bool cull_eligible = primitive < OpcodeDecoder::Primitive::GX_DRAW_LINES &&
+                               !g_vertex_manager->HasSendableVertices();
+    const VertexManagerBase::CpuCullPlan cull_plan =
+        cull_eligible ? g_vertex_manager->GetCpuCullPlan() : VertexManagerBase::CpuCullPlan::None;
+    bool can_cpu_cull = cull_plan != VertexManagerBase::CpuCullPlan::None;
 
     // if cull mode is CULL_ALL, tell VertexManager to skip triangles and quads.
     // They still need to go through vertex loading, because we need to calculate a zfreeze
@@ -456,16 +473,23 @@ int RunVertices(int vtx_attr_group, OpcodeDecoder::Primitive primitive, int coun
       count -= run;
       DataReader dst = g_vertex_manager->PrepareForAdditionalData(primitive, run, stride,
                                                                   cullall || can_cpu_cull);
-      HideObjectEngine::Engine::GetInstance().CaptureVertexPrefix(
-          src, static_cast<size_t>(run) * loader->m_vertex_size);
+#ifdef ENABLE_VR
+      if (VR::FrameInterpolation::IsRecording()) [[unlikely]]
+        g_vertex_manager->AddInterpolationSource(loader, src, static_cast<u32>(run));
+#endif
+      HideObjectEngine::Engine& hide_engine = HideObjectEngine::Engine::GetInstance();
+      hide_engine.CaptureVertexPrefix(src, static_cast<size_t>(run) * loader->m_vertex_size);
+      // A picked hide code's preview: what it would hide is drawn pink.
+      if (hide_engine.HasPinkPreview() && hide_engine.MatchesPinkPreview(src)) [[unlikely]]
+        g_vertex_manager->MarkPinkPreviewBatch();
 
       const int num_loaded = loader->RunVertices(src, dst.GetPointer(), run);
       src += loader->m_vertex_size * max_vertices;
 
       if (can_cpu_cull && !cullall)
       {
-        const bool all_culled =
-            g_vertex_manager->AreAllVerticesCulled(loader, primitive, dst.GetPointer(), num_loaded);
+        const bool all_culled = g_vertex_manager->AreAllVerticesCulled(
+            loader, primitive, dst.GetPointer(), num_loaded, cull_plan);
         if (!all_culled)
         {
           DataReader new_dst = g_vertex_manager->DisableCullAll(stride);

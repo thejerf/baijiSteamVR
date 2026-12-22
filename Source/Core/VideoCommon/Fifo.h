@@ -71,10 +71,40 @@ public:
   void FlushGpu();
   void RunGpu();
   void GpuMaySleep();
+  // Any thread: the GPU loop runs its payload again soon, even when it has no FIFO work (VR frame
+  // interpolation's replay requests). Dual core only. Not while a thread waits for the loop to go
+  // idle (FlushGpu, PauseAndLock): wakes at the headset rate, with payloads that sleep in the
+  // paused-present tick (a pause reports Paused before the CPU stops), would never let the loop go
+  // idle, and the CPU thread waiting in an idle skip would never reach the pause. The request is
+  // served when the loop next runs.
+  void WakeGpuThread()
+  {
+    if (m_gpu_loop_waiters.load() == 0)
+      m_gpu_mainloop.Wakeup();
+  }
+  // Single core: the CPU thread runs the video backend, so it serves the requests other threads
+  // make of it (VR frame interpolation's replays) after its GPU slices and while it throttles.
+  bool ServesVideoRequestsOnCPU() const;
+  void ServeVideoRequestsOnCPU();
   void RunGpuLoop();
   void ExitGpuLoop();
   void EmulatorState(bool running);
   void ResetVideoBuffer();
+
+  // While emulation is paused, an OpenXR session still needs frames, and the in-game VR menu
+  // is drawn at present time: keep presenting the last frame, about once per display period.
+  // Runs on the thread doing video work (the GPU loop in dual core, the CPU thread's pause wait
+  // in single core), never while another thread holds PauseAndLock. Returns whether it
+  // presented.
+  bool RunPausedPresent();
+  bool WantsPausedPresents() const;
+
+  // Diagnostics (agent tools): bytes the GPU thread copied from the FIFO but has not decoded yet
+  // (an incomplete command waits for the rest). Read unlocked.
+  size_t GetVideoBufferPendingBytes() const
+  {
+    return static_cast<size_t>(m_video_buffer_write_ptr.load() - m_video_buffer_read_ptr);
+  }
 
 private:
   void RefreshConfig();
@@ -87,6 +117,10 @@ private:
   static constexpr u32 FIFO_SIZE = 2 * 1024 * 1024;
 
   Common::BlockingLoop m_gpu_mainloop;
+  // Threads waiting for m_gpu_mainloop to go idle. The paused-present tick only keeps the loop
+  // awake while there are none, so their waits can complete.
+  std::atomic<int> m_gpu_loop_waiters = 0;
+  u64 m_next_paused_present_us = 0;
 
   Common::Flag m_emu_running_state;
 

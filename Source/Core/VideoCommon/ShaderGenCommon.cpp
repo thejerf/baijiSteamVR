@@ -78,9 +78,9 @@ ShaderHostConfig ShaderHostConfig::GetCurrent()
   bits.backend_gl_layer_in_fs = g_backend_info.bSupportsGLLayerInFS;
 #ifdef ENABLE_VR
   bits.vr_stereo = g_ActiveConfig.stereo_mode == StereoMode::OpenXR;
-  bits.vk_multiview = bits.vr_stereo && g_backend_info.bSupportsMultiview &&
-                      g_ActiveConfig.vr_use_vulkan_multiview &&
-                      g_ActiveConfig.iMultisamples == 1;
+  // OpenXR stereo, or the VR flat screen's own stereoscopy (vr_stereo off: the VS only applies
+  // Dolphin's per-view stereo offset).
+  bits.vk_multiview = g_ActiveConfig.UseStereoMultiview();
 #endif
   return bits;
 }
@@ -408,6 +408,78 @@ void GenerateVSPointExpansion(ShaderCode& object, std::string_view indent, u32 t
     }
     object.Write("{}}}\n", indent);
   }
+}
+
+void GenerateVRScreenTexGen(ShaderCode& object, std::string_view indent, std::string_view output,
+                            u32 texgens)
+{
+  if (texgens == 0)
+    return;
+  // A mirrored axis (cvr_screen_texgen[1].w for x, [2].w for y): the eye's clip position of the
+  // vertex mirrored in view space, as the game mirrored its reflection pass, mirrored back.
+  object.Write("{0}if (" I_VR_SCREEN_TEXGEN "[0].w > 0.5)\n"
+               "{0}{{\n"
+               "{0}  float2 vr_screen_sign = float2(1.0 - 2.0 * " I_VR_SCREEN_TEXGEN
+               "[1].w, 1.0 - 2.0 * " I_VR_SCREEN_TEXGEN "[2].w);\n"
+               "{0}  float4 vr_screen_vp = float4(vp.xy * vr_screen_sign, vp.z, vp.w);\n"
+               "{0}  float3 vr_screen_clip = float3(dot(row0, vr_screen_vp) * vr_screen_sign.x, "
+               "dot(row1, vr_screen_vp) * vr_screen_sign.y, -dot(zrow, vr_screen_vp));\n"
+               "{0}  float3 vr_screen_tc = float3(dot(" I_VR_SCREEN_TEXGEN
+               "[0].xyz, vr_screen_clip), dot(" I_VR_SCREEN_TEXGEN
+               "[1].xyz, vr_screen_clip), dot(" I_VR_SCREEN_TEXGEN "[2].xyz, vr_screen_clip));\n"
+               "{0}  int vr_screen_texgen_index = int(" I_VR_SCREEN_TEXGEN "[0].w + 0.5) - 1;\n",
+               indent);
+  for (u32 i = 0; i < texgens; ++i)
+  {
+    object.Write("{0}  if (vr_screen_texgen_index == {1})\n"
+                 "{0}    {2}.tex{1} = vr_screen_tc;\n",
+                 indent, i, output);
+  }
+  object.Write("{}}}\n", indent);
+}
+
+void GenerateVRSceneDepthPlacement(ShaderCode& object, std::string_view indent, std::string_view vp)
+{
+  // The scene's clip W at the vertex's depth; a depth beyond the far plane goes far away. Any other
+  // draw of the perspective route: its view point's remap, the identity unless an N64 game's
+  // coordinates go back to its camera (VR::CalculateVRN64ViewRemap).
+  object.Write(
+      "{0}if (" I_STEREOPARAMS ".w > 1.125)\n"
+      "{0}{{\n"
+      "{0}  float scene_w = 1.0 / max({1}.z * " I_VR_SCREEN ".x + " I_VR_SCREEN ".y, 1.0e-7);\n"
+      "{0}  {1} = float4(scene_w * ({1}.x * " I_VR_PANE_REMAP ".x + " I_VR_PANE_REMAP
+      ".z), scene_w * ({1}.y * " I_VR_PANE_REMAP ".y + " I_VR_PANE_REMAP ".w), -scene_w, 1.0);\n"
+      "{0}}}\n"
+      "{0}else\n"
+      "{0}{{\n"
+      "{0}  {1}.xy = {1}.xy * " I_VR_PANE_REMAP ".xy + {1}.zz * " I_VR_PANE_REMAP ".zw;\n"
+      "{0}}}\n",
+      indent, vp);
+}
+
+void GenerateVRSceneScissorPlanes(ShaderCode& object, std::string_view indent, std::string_view pos,
+                                  bool corrected, std::string_view clip)
+{
+  // The distances are linear in the vertex's view position, as is each eye's clip position: the
+  // triangles are cut exactly along the planes, whatever the eye sees them from.
+  object.Write("{0}if (" I_VR_PANE_CLIP ".x > -1.0e5)\n"
+               "{0}{{\n",
+               indent);
+  if (corrected)
+  {
+    object.Write("{0}  float2 vr_game_xy = ({1}.xy + {1}.w * " I_VR_PIXELCENTER
+                 ".xy) * sign(" I_VR_PIXELCENTER ".xy * float2(1.0, -1.0));\n",
+                 indent, pos);
+  }
+  else
+  {
+    object.Write("{0}  float2 vr_game_xy = {1}.xy;\n", indent, pos);
+  }
+  object.Write("{0}  {1} = float4(vr_game_xy.x - " I_VR_PANE_CLIP ".x * {2}.w, " I_VR_PANE_CLIP
+               ".y * {2}.w - vr_game_xy.x, vr_game_xy.y - " I_VR_PANE_CLIP
+               ".z * {2}.w, " I_VR_PANE_CLIP ".w * {2}.w - vr_game_xy.y);\n"
+               "{0}}}\n",
+               indent, clip, pos);
 }
 
 const char* GetInterpolationQualifier(bool msaa, bool ssaa, bool in_glsl_interface_block, bool in)

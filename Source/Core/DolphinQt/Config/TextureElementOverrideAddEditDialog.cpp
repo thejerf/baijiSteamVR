@@ -29,6 +29,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSizePolicy>
 #include <QSpinBox>
@@ -81,6 +82,13 @@ public:
     setAcceptDrops(true);
   }
 
+  // Never narrower than a whole hash. When there is room, as wide as two: a field can hold several.
+  QSize sizeHint() const override { return {HashWidth(2), QLineEdit::sizeHint().height()}; }
+  QSize minimumSizeHint() const override
+  {
+    return {HashWidth(1), QLineEdit::minimumSizeHint().height()};
+  }
+
 protected:
   void dragEnterEvent(QDragEnterEvent* event) override
   {
@@ -118,10 +126,44 @@ protected:
   }
 
 private:
+  // 16 digits per hash, plus two digits of room for the frame.
+  int HashWidth(int hashes) const
+  {
+    return fontMetrics().horizontalAdvance(QString(16 * hashes + 2, QLatin1Char('0')));
+  }
+
   DropHandler m_drop_handler;
 };
 
 }  // namespace
+
+// The hash list asks for room for its rows (up to MAX_VISIBLE_TEXTURE_HASH_ROWS) but needs only
+// one: the others scroll, so it never makes the dialog taller than the other fields.
+class TextureElementOverrideAddEditDialog::TextureHashScrollArea final : public QScrollArea
+{
+public:
+  void SetVisibleRows(int rows)
+  {
+    m_visible_rows = rows;
+    updateGeometry();
+  }
+
+  // The rows plus the scroll bar: whole hashes stay readable when the list scrolls.
+  QSize sizeHint() const override
+  {
+    return {widget()->sizeHint().width() + verticalScrollBar()->sizeHint().width(),
+            m_visible_rows * TEXTURE_HASH_ROW_HEIGHT};
+  }
+
+  QSize minimumSizeHint() const override
+  {
+    return {widget()->minimumSizeHint().width() + verticalScrollBar()->sizeHint().width(),
+            TEXTURE_HASH_ROW_HEIGHT};
+  }
+
+private:
+  int m_visible_rows = 1;
+};
 
 using HandlingType = TextureElementManager::HandlingType;
 using AnchorRotationMode = TextureElementManager::AnchorRotationMode;
@@ -134,7 +176,6 @@ TextureElementOverrideAddEditDialog::TextureElementOverrideAddEditDialog(
 {
   setWindowTitle(edit_override ? tr("Edit Texture Element Override") :
                                  tr("Add Texture Element Override"));
-  setMinimumWidth(350);
 
   m_name_edit = new QLineEdit;
   m_name_edit->setPlaceholderText(tr("Override name..."));
@@ -346,7 +387,7 @@ TextureElementOverrideAddEditDialog::TextureElementOverrideAddEditDialog(
   m_texture_hash_layout->setContentsMargins(0, 0, 0, 0);
   m_texture_hash_layout->setSpacing(4);
   m_texture_hash_layout->setAlignment(Qt::AlignTop);
-  m_texture_hash_scroll = new QScrollArea;
+  m_texture_hash_scroll = new TextureHashScrollArea;
   m_texture_hash_scroll->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
   m_texture_hash_scroll->setWidgetResizable(true);
   m_texture_hash_scroll->setFrameShape(QFrame::NoFrame);
@@ -367,6 +408,7 @@ TextureElementOverrideAddEditDialog::TextureElementOverrideAddEditDialog(
     m_element_depth_spin->setValue(edit_override->element_depth);
     if (edit_override->units_per_meter > 0.0f)
       m_units_per_meter_spin->setValue(edit_override->units_per_meter);
+    m_depth_limits.SetValues(edit_override->min_depth, edit_override->max_depth);
     m_passthrough_opacity_spin->setValue(edit_override->passthrough_opacity);
     m_anchor_right_spin->setValue(edit_override->anchor_right);
     m_anchor_up_spin->setValue(edit_override->anchor_up);
@@ -433,6 +475,7 @@ TextureElementOverrideAddEditDialog::TextureElementOverrideAddEditDialog(
   form->addRow(m_condition_mode_label, m_condition_mode_combo);
   form->addRow(m_element_depth_label, m_element_depth_spin);
   form->addRow(m_units_per_meter_label, m_units_per_meter_spin);
+  m_depth_limits.AddRows(form);
   form->addRow(m_passthrough_opacity_label, m_passthrough_opacity_spin);
   form->addRow(m_anchor_right_label, m_anchor_right_spin);
   form->addRow(m_anchor_up_label, m_anchor_up_spin);
@@ -448,8 +491,24 @@ TextureElementOverrideAddEditDialog::TextureElementOverrideAddEditDialog(
   form->addRow(m_anchor_ctrl_roll_label, m_anchor_ctrl_roll_spin);
   form->addRow(QString(), m_view_textures_button);
   form->addRow(QString(), m_import_textures_button);
-  form->addRow(tr("Texture Hashes:"), m_texture_hash_scroll);
   form->addRow(tr("Comments:"), m_comments_edit);
+
+  // The hashes get a column of their own beside the other fields, so the dialog is no taller than
+  // the fields and fits small screens.
+  auto* hash_column = new QVBoxLayout;
+  hash_column->addWidget(new QLabel(tr("Texture Hashes:")));
+  hash_column->addWidget(m_texture_hash_scroll, 1);
+
+  auto* separator = new QFrame;
+  separator->setFrameShape(QFrame::VLine);
+  // A sunken line vanishes in the dark palette.
+  separator->setFrameShadow(QFrame::Plain);
+  separator->setForegroundRole(QPalette::Mid);
+
+  auto* columns = new QHBoxLayout;
+  columns->addLayout(form, 1);
+  columns->addWidget(separator);
+  columns->addLayout(hash_column, 1);
 
   auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
   connect(buttons, &QDialogButtonBox::accepted, this,
@@ -468,7 +527,7 @@ TextureElementOverrideAddEditDialog::TextureElementOverrideAddEditDialog(
           &TextureElementOverrideAddEditDialog::OnImportTextures);
 
   auto* layout = new QVBoxLayout;
-  layout->addLayout(form);
+  layout->addLayout(columns);
   layout->addWidget(buttons);
   setLayout(layout);
 
@@ -498,6 +557,8 @@ TextureElementOverride TextureElementOverrideAddEditDialog::GetResult() const
   result.units_per_meter = result.handling == HandlingType::UnitsPerMeter ?
                                static_cast<float>(m_units_per_meter_spin->value()) :
                                -1.0f;
+  result.min_depth = m_depth_limits.GetMinDepth();
+  result.max_depth = m_depth_limits.GetMaxDepth();
   result.passthrough_opacity = result.handling == HandlingType::Passthrough ?
                                    static_cast<float>(m_passthrough_opacity_spin->value()) :
                                    0.0f;
@@ -548,6 +609,11 @@ void TextureElementOverrideAddEditDialog::OnAccept()
   if (m_name_edit->text().trimmed().isEmpty())
   {
     QMessageBox::warning(this, tr("Validation Error"), tr("Name cannot be empty."));
+    return;
+  }
+  if (const QString depth_error = m_depth_limits.Validate(); !depth_error.isEmpty())
+  {
+    QMessageBox::warning(this, tr("Validation Error"), depth_error);
     return;
   }
 
@@ -823,7 +889,7 @@ void TextureElementOverrideAddEditDialog::AddTextureHashField(const QString& tex
          "or drop one or more dumped PNG/DDS texture files here."));
   edit->setText(text);
 
-  // Thumbnail of the matching dumped texture, shown beside the hash.
+  // Thumbnail of the matching dumped texture, shown before the hash.
   auto* preview = new QLabel;
   preview->setFixedSize(TEXTURE_HASH_PREVIEW_SIZE, TEXTURE_HASH_PREVIEW_SIZE);
   preview->setAlignment(Qt::AlignCenter);
@@ -833,10 +899,10 @@ void TextureElementOverrideAddEditDialog::AddTextureHashField(const QString& tex
   auto* row_layout = new QHBoxLayout(row);
   row_layout->setContentsMargins(0, 0, 0, 0);
   row_layout->setSpacing(6);
-  row_layout->addWidget(edit, 1);
   row_layout->addWidget(preview);
+  row_layout->addWidget(edit);
 
-  m_texture_hash_layout->addWidget(row);
+  m_texture_hash_layout->addWidget(row, 0, Qt::AlignHCenter);
   m_texture_hash_edits.push_back(edit);
   m_texture_hash_previews.push_back(preview);
   m_texture_hash_rows.push_back(row);
@@ -879,9 +945,15 @@ void TextureElementOverrideAddEditDialog::EnsureTextureHashFieldRows()
     delete row;  // Deletes its child edit and preview label too.
   }
 
-  const int visible_rows = std::min(desired_rows, MAX_VISIBLE_TEXTURE_HASH_ROWS);
-  const int viewport_height = visible_rows * TEXTURE_HASH_ROW_HEIGHT;
-  m_texture_hash_scroll->setMinimumHeight(viewport_height);
+  // The dialog grows with the list while the whole list fits in it. Once the user has shrunk it
+  // and the list scrolls, it keeps their size.
+  const bool list_fits =
+      m_texture_hash_scroll->height() >= m_texture_hash_scroll->sizeHint().height();
+  m_texture_hash_scroll->SetVisibleRows(std::min(desired_rows, MAX_VISIBLE_TEXTURE_HASH_ROWS));
+  const int missing_height =
+      m_texture_hash_scroll->sizeHint().height() - m_texture_hash_scroll->height();
+  if (isVisible() && list_fits && missing_height > 0)
+    resize(width(), height() + missing_height);
 
   m_updating_texture_hash_fields = false;
 }

@@ -82,6 +82,11 @@ public:
   virtual std::unique_ptr<AbstractFramebuffer>
   CreateFramebuffer(AbstractTexture* color_attachment, AbstractTexture* depth_attachment,
                     std::vector<AbstractTexture*> additional_color_attachments = {}) = 0;
+  // A framebuffer drawn with the EFB's pipelines (VR frame interpolation's copy of the EFB): the
+  // same kind of render pass as the EFB's. Vulkan: multiview when the EFB is.
+  virtual std::unique_ptr<AbstractFramebuffer>
+  CreateEFBCompatibleFramebuffer(AbstractTexture* color_attachment,
+                                 AbstractTexture* depth_attachment);
 
   // Framebuffer operations.
   virtual void SetFramebuffer(AbstractFramebuffer* framebuffer);
@@ -100,6 +105,22 @@ public:
   {
     return false;
   }
+
+  // Clears the first color attachment (color and alpha together) and/or the depth of the current
+  // framebuffer within its render pass, leaving the additional color attachments as they are (a
+  // clear that keeps the VR passthrough coverage, without a render pass of its own on tilers).
+  // Returns false when the backend cannot.
+  virtual bool ClearRegionKeepingAdditionalAttachments(const MathUtil::Rectangle<int>& target_rc,
+                                                       bool color_enable, bool z_enable, u32 color,
+                                                       u32 z)
+  {
+    return false;
+  }
+
+  // The emulated frame about to run is not representative (the agent's draw-ID pass draws with
+  // other pipelines into another framebuffer): the selective EFB foveation must neither time its
+  // passes nor count them.
+  virtual void SkipFrameForVRFoveation() {}
 
   // Drawing with currently-bound pipeline state.
   virtual void Draw(u32 base_vertex, u32 num_vertices) {}
@@ -151,6 +172,8 @@ public:
 
   // Stores the last viewport and scissor, the stored data is restored in 'EndUtilityDrawing'
   void StoreViewportAndScissor(const ViewportAndScissor& viewport_and_scissor);
+  // The GX draws' viewport and scissor (the stored ones).
+  const ViewportAndScissor& GetStoredViewportAndScissor() const { return m_viewport_and_scissor; }
 
   // Sets viewport and scissor to the specified rectangle. rect is assumed to be in framebuffer
   // coordinates, i.e. lower-left origin in OpenGL.
@@ -173,6 +196,10 @@ public:
 
   virtual void Flush() {}
   virtual void WaitForGPUIdle() {}
+
+  // Loses the GPU device as a driver reset does, to test how Dolphin handles it. False when the
+  // backend cannot (D3D12 can: ID3D12Device5::RemoveDevice).
+  virtual bool RemoveDeviceForTesting() { return false; }
 
   // For opengl's glDrawBuffer
   virtual void SelectLeftBuffer() {}

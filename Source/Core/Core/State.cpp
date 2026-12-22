@@ -16,6 +16,7 @@
 
 #include <fmt/chrono.h>
 #include <fmt/format.h>
+#include <fmt/std.h>
 
 #include <lz4.h>
 #include <lzo/lzo1x.h>
@@ -26,8 +27,10 @@
 #include "Common/Contains.h"
 #include "Common/FileUtil.h"
 #include "Common/IOFile.h"
+#include "Common/LocaleUtil.h"
 #include "Common/Logging/Log.h"
 #include "Common/MsgHandler.h"
+#include "Common/StringUtil.h"
 #include "Common/Thread.h"
 #include "Common/TimeUtil.h"
 #include "Common/TransferableSharedMutex.h"
@@ -46,6 +49,9 @@
 #include "Core/NetPlayProto.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/System.h"
+#ifdef ENABLE_VR
+#include "Core/VRPatch/VRPatch.h"
+#endif
 
 #include "UICommon/UICommon.h"
 
@@ -80,7 +86,7 @@ static u32 s_last_state_size = 0;
 // Shared locks are acquired for each state save task.
 // Tasks generally transition from: Calling thread -> CPU thread -> Compress/Write thread.
 // Holding an "exclusive" lock will:
-// 1. Ensure all previous save tasks have been completely written to the file systen.
+// 1. Ensure all previous save tasks have been completely written to the file system.
 // 2. Prevent new tasks from starting.
 static Common::TransferableSharedMutex s_state_saves_in_progress;
 
@@ -97,7 +103,7 @@ struct CompressAndDumpStateArgs
 static Common::WorkQueueThreadSP<CompressAndDumpStateArgs> s_compress_and_dump_thread;
 
 // Don't forget to increase this after doing changes on the savestate system
-constexpr u32 STATE_VERSION = 181;  // Last changed for VR pane-remap GS constant
+constexpr u32 STATE_VERSION = 196;  // Last changed in PR 14646 (DolphinXR numbering; upstream 192)
 
 // Increase this if the StateExtendedHeader definition changes
 constexpr u32 EXTENDED_HEADER_VERSION = 1;  // Last changed in PR 12217
@@ -193,6 +199,10 @@ static void DoState(Core::System& system, PointerWrap& p)
   p.DoMarker("Wiimote");
   Gecko::DoState(p);
   p.DoMarker("Gecko");
+#ifdef ENABLE_VR
+  // Writes nothing: after a load, the VR game patches reinstall what the loaded RAM lacks.
+  VRPatch::DoState(p);
+#endif
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   AchievementManager::GetInstance().DoState(p);
@@ -261,15 +271,15 @@ namespace
 struct SlotWithTimestamp
 {
   // 1-based indexing.
-  int slot;
+  u32 slot;
   double timestamp;
 };
 }  // namespace
 
 // Returns first slot number (1-based indexing) not in the vector.
-static std::optional<int> GetEmptySlot(const std::vector<SlotWithTimestamp>& used_slots)
+static std::optional<u32> GetEmptySlot(std::span<const SlotWithTimestamp> used_slots)
 {
-  for (int i = 1; i <= int(NUM_STATES); ++i)
+  for (u32 i = 1; i <= NUM_STATES; ++i)
   {
     if (!Common::Contains(used_slots, i, &SlotWithTimestamp::slot))
       return i;
@@ -298,10 +308,10 @@ static std::string SystemTimeAsDoubleToString(double time)
     return "";
 
   // fmt is locale agnostic by default, so explicitly use current locale.
-  return fmt::format(std::locale{""}, "{:%x %X}", *local_time);
+  return fmt::format(Common::GetEnvironmentLocale(), "{:%x %X}", *local_time);
 }
 
-static std::string MakeStateFilename(int number)
+static std::string MakeStateFilename(u32 number)
 {
   return fmt::format("{}{}.s{:02d}", File::GetUserPath(D_STATESAVES_IDX),
                      SConfig::GetInstance().GetGameID(), number);
@@ -311,7 +321,7 @@ static std::vector<SlotWithTimestamp> GetUsedSlotsWithTimestamp()
 {
   std::vector<SlotWithTimestamp> result;
   StateHeader header;
-  for (int i = 1; i <= int(NUM_STATES); ++i)
+  for (u32 i = 1; i <= NUM_STATES; ++i)
   {
     std::string filename = MakeStateFilename(i);
     if (!File::Exists(filename) || !ReadHeader(filename, header))
@@ -335,7 +345,7 @@ static void CompressBufferToFile(std::span<const u8> raw_buffer, File::IOFile& f
     Common::UniqueBuffer<char> compressed_buffer(LZ4_compressBound(bytes_to_compress));
     const int compressed_len = LZ4_compress_default(
         reinterpret_cast<const char*>(raw_buffer.data()) + total_bytes_compressed,
-        compressed_buffer.get(), bytes_to_compress, int(compressed_buffer.size()));
+        compressed_buffer.get(), bytes_to_compress, static_cast<int>(compressed_buffer.size()));
 
     if (compressed_len == 0)
     {
@@ -468,8 +478,9 @@ static void CompressAndDumpState(Core::System& system, const CompressAndDumpStat
   }
   else
   {
-    const std::filesystem::path temp_path(filename);
-    Core::DisplayMessage(fmt::format("Saved State to {}", temp_path.filename().string()), 2000);
+    const std::filesystem::path temp_path(StringToPath(filename));
+    Core::DisplayMessage(fmt::format("Saved State to {}", PathToString(temp_path.filename())),
+                         2000);
   }
 }
 
@@ -477,7 +488,7 @@ static void SaveAsFromCore(Core::System& system, std::string filename, SaveOptio
 {
   // Try with a buffer a bit larger than the previous state.
   // This will often avoid the "Measure" step.
-  const auto buffer_size_estimate = std::size_t(s_last_state_size) * 110 / 100;
+  const auto buffer_size_estimate = static_cast<std::size_t>(s_last_state_size) * 110 / 100;
   Common::UniqueBuffer<u8> buffer{buffer_size_estimate};
 
   if (const auto actual_size = SaveToBuffer(system, buffer))
@@ -630,7 +641,7 @@ static bool ReadHeader(const std::string& filename, StateHeader& header)
   return ReadStateHeaderFromFile(header, f, get_version_header);
 }
 
-std::string GetInfoStringOfSlot(int slot, bool translate)
+std::string GetInfoStringOfSlot(u32 slot, bool translate)
 {
   std::lock_guard lk{s_state_saves_in_progress};
 
@@ -645,7 +656,7 @@ std::string GetInfoStringOfSlot(int slot, bool translate)
   return SystemTimeAsDoubleToString(header.legacy_header.time);
 }
 
-u64 GetUnixTimeOfSlot(int slot)
+u64 GetUnixTimeOfSlot(u32 slot)
 {
   std::lock_guard lk{s_state_saves_in_progress};
 
@@ -865,9 +876,9 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
   {
     if (loaded_successfully)
     {
-      std::filesystem::path temp_filename(std::move(filename));
-      Core::DisplayMessage(fmt::format("Loaded State from {}", temp_filename.filename().string()),
-                           2000);
+      const std::filesystem::path temp_filename(StringToPath(filename));
+      Core::DisplayMessage(
+          fmt::format("Loaded State from {}", PathToString(temp_filename.filename())), 2000);
       if (File::Exists(filename + ".dtm"))
       {
         movie.LoadInput(filename + ".dtm");
@@ -924,12 +935,12 @@ void Shutdown()
   s_flush_unsaved_data_hook.reset();
 }
 
-void Save(Core::System& system, int slot, SaveOptions options)
+void Save(Core::System& system, u32 slot, SaveOptions options)
 {
   SaveAs(system, MakeStateFilename(slot), options);
 }
 
-void Load(Core::System& system, int slot)
+void Load(Core::System& system, u32 slot)
 {
   LoadAs(system, MakeStateFilename(slot));
 }
@@ -949,7 +960,7 @@ void LoadLastSaved(Core::System& system, int i)
     WaitForPendingSaves();
 
     std::vector<SlotWithTimestamp> used_slots = GetUsedSlotsWithTimestamp();
-    if (std::size_t(i) > used_slots.size())
+    if (static_cast<std::size_t>(i) > used_slots.size())
     {
       Core::DisplayMessage("State doesn't exist", 2000);
       return;

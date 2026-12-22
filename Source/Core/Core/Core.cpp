@@ -85,15 +85,23 @@
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 #include "InputCommon/GCAdapter.h"
 
+#ifdef ENABLE_VR
+#include "Common/VR/OpenXRInputState.h"
+#endif
+
 #include "VideoCommon/AsyncRequests.h"
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FrameDumper.h"
+#include "VideoCommon/GPUDeviceLost.h"
 #include "VideoCommon/OnScreenDisplay.h"
 #include "VideoCommon/PerformanceMetrics.h"
 #include "VideoCommon/VideoBackendBase.h"
 #include "VideoCommon/VideoEvents.h"
 #if defined(ANDROID) && defined(ENABLE_VR)
 #include "VideoCommon/VR/OpenXRManager.h"
+#endif
+#if defined(ENABLE_VR) && defined(HAS_VULKAN)
+#include "VideoCommon/VR/OpenXRUtilitySession.h"
 #endif
 
 namespace Core
@@ -269,6 +277,11 @@ bool Init(Core::System& system, std::unique_ptr<BootParameters> boot, const Wind
   INFO_LOG_FMT(BOOT, "Starting core = {} mode", system.IsWii() ? "Wii" : "GameCube");
   INFO_LOG_FMT(BOOT, "CPU Thread separate = {}", system.IsDualCoreMode() ? "Yes" : "No");
 
+#if defined(ENABLE_VR) && defined(HAS_VULKAN)
+  // The VR controller mapper's OpenXR session ends before the game's video backend is chosen.
+  VR::OpenXRUtilitySession::StopRunningSession();
+#endif
+
   // Manually reactivate the video backend in case a GameINI overrides the video backend setting.
   VideoBackendBase::PopulateBackendInfo(wsi);
 
@@ -284,9 +297,7 @@ bool Init(Core::System& system, std::unique_ptr<BootParameters> boot, const Wind
 
 static void ResetRumble()
 {
-#if defined(__LIBUSB__)
   GCAdapter::ResetRumble();
-#endif
   if (!Pad::IsInitialized())
     return;
   for (int i = 0; i < 4; ++i)
@@ -375,7 +386,7 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
   DolphinAnalytics::Instance().ReportGameStart();
 
   // Clear performance data collected from previous threads.
-  g_perf_metrics.Reset();
+  system.GetPerfMetrics().Reset();
 
   // The JIT need to be able to intercept faults, both for fastmem and for the BLR optimization.
   const bool exception_handler = EMM::IsExceptionHandlerSupported();
@@ -484,8 +495,7 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
   }
   else
   {
-    // FIFO log does not contain any frames, cannot continue.
-    PanicAlertFmt("FIFO file is invalid, cannot playback.");
+    PanicAlertFmt("FIFO file doesn't contain any frame, cannot playback.");
     system.GetFifoPlayer().Close();
     return;
   }
@@ -664,7 +674,15 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
   const auto video_guard = GetInitializedVideoGuard(system, wsi);
   if (!video_guard)
   {
-    PanicAlertFmt("Failed to initialize video backend!");
+    if (VideoCommon::WasGPUDeviceLostInThisProcess())
+    {
+      CriticalAlertFmtT("The video backend could not start: the GPU it lost earlier cannot be used "
+                        "again until Dolphin restarts. Close Dolphin and open it again.");
+    }
+    else
+    {
+      PanicAlertFmt("Failed to initialize video backend!");
+    }
     return;
   }
 
@@ -885,6 +903,15 @@ static void RestoreStateAndUnlock(Core::System& system, const bool unpause_on_un
   system.GetCPU().RestoreStateAndUnlock(unpause_on_unlock);
 }
 
+bool TryRunUnlessPausedAndLocked(const std::function<void()>& function)
+{
+  std::unique_lock lock(s_core_mutex, std::try_to_lock);
+  if (!lock.owns_lock())
+    return false;
+  function();
+  return true;
+}
+
 void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> function)
 {
   if (IsCPUThread())
@@ -916,11 +943,15 @@ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> funct
 // Called from Renderer::Swap (GPU thread) when a frame is presented to the host screen.
 void Callback_FramePresented(const PresentInfo& present_info)
 {
-  g_perf_metrics.CountFrame();
+  auto& perf_metrics = Core::System::GetInstance().GetPerfMetrics();
+  perf_metrics.CountFrame();
 
   const auto presentation_offset =
       present_info.actual_present_time - present_info.intended_present_time;
-  g_perf_metrics.SetLatestFramePresentationOffset(presentation_offset);
+  perf_metrics.SetLatestFramePresentationOffset(presentation_offset);
+
+  perf_metrics.SetLatestFrameBufferSize(present_info.frame_buffer_width,
+                                        present_info.frame_buffer_height);
 
   if (present_info.reason == PresentInfo::PresentReason::VideoInterfaceDuplicate)
     return;
@@ -989,10 +1020,9 @@ Common::EventHook AddOnStateChangedCallback(StateChangedCallbackFunc callback)
   return s_state_changed_event.Register(std::move(callback));
 }
 
-void NotifyStateChanged(Core::State state)
+void NotifyStateChanged(const Core::State state)
 {
   s_state_changed_event.Trigger(state);
-  g_perf_metrics.OnEmulationStateChanged(state);
 }
 
 void UpdateWantDeterminism(Core::System& system, bool initial)
@@ -1087,6 +1117,15 @@ void DoFrameStep(Core::System& system)
 
 void UpdateInputGate(bool require_focus, bool require_full_focus)
 {
+#ifdef ENABLE_VR
+  // The in-game VR menu is capturing a controller input to bind; it must not reach the game.
+  if (Common::VR::OpenXRInputState::IsBindingCaptureActive())
+  {
+    ControlReference::SetInputGate(false);
+    return;
+  }
+#endif
+
   // If the user accepts background input, controls should pass even if an on screen interface is on
   const bool focus_passes =
       !require_focus ||

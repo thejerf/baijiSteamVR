@@ -3,6 +3,10 @@
 
 #include "VideoCommon/Fifo.h"
 
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
 #include <atomic>
 #include <cstring>
 
@@ -14,9 +18,11 @@
 #include "Common/MemoryUtil.h"
 #include "Common/MsgHandler.h"
 #include "Common/Thread.h"
+#include "Common/Timer.h"
 
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
+#include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/Memmap.h"
@@ -28,14 +34,31 @@
 #include "VideoCommon/CommandProcessor.h"
 #include "VideoCommon/DataReader.h"
 #include "VideoCommon/FramebufferManager.h"
+#include "VideoCommon/GPUDeviceLost.h"
 #include "VideoCommon/OpcodeDecoding.h"
 #include "VideoCommon/VertexLoaderManager.h"
+#include "VideoCommon/TextureCacheBase.h"
 #include "VideoCommon/VertexManagerBase.h"
+#include "VideoCommon/Present.h"
 #include "VideoCommon/VideoBackendBase.h"
+#include "VideoCommon/VideoConfig.h"
+#ifdef ENABLE_VR
+#include "VideoCommon/VR/FrameInterpolation.h"
+#include "VideoCommon/VR/OpenXRManager.h"
+#endif
 
 namespace Fifo
 {
 static constexpr int GPU_TIME_SLOT_SIZE = 1000;
+
+// Runs the commands in [read, write) and returns where it stopped. Once the GPU device is lost they
+// are dropped: nothing more may reach the backend, and emulation is stopping.
+static u8* RunOrDropFifo(u8* read, u8* write, u32* cycles)
+{
+  if (VideoCommon::IsGPUDeviceLost()) [[unlikely]]
+    return write;
+  return OpcodeDecoder::RunFifo(DataReader(read, write), cycles);
+}
 
 FifoManager::FifoManager(Core::System& system) : m_system{system}
 {
@@ -55,9 +78,16 @@ void FifoManager::DoState(PointerWrap& p)
 {
   p.DoArray(m_video_buffer, FIFO_SIZE);
   u8* write_ptr = m_video_buffer_write_ptr;
-  p.DoPointer(write_ptr, m_video_buffer);
+  if (!p.DoPointer(write_ptr, m_video_buffer, FIFO_SIZE))
+    return;
   m_video_buffer_write_ptr = write_ptr;
-  p.DoPointer(m_video_buffer_read_ptr, m_video_buffer);
+  if (!p.DoPointer(m_video_buffer_read_ptr, m_video_buffer, FIFO_SIZE))
+    return;
+  if (p.IsReadMode() && m_video_buffer_read_ptr > write_ptr)
+  {
+    p.SetMeasureMode();
+    return;
+  }
   if (p.IsReadMode() && m_use_deterministic_gpu_thread)
   {
     // We're good and paused, right?
@@ -76,7 +106,9 @@ void FifoManager::PauseAndLock()
   if (!m_system.IsDualCoreMode() || m_use_deterministic_gpu_thread)
     return;
 
+  ++m_gpu_loop_waiters;
   m_gpu_mainloop.WaitYield(std::chrono::milliseconds(100), Host_YieldToUI);
+  --m_gpu_loop_waiters;
 }
 
 void FifoManager::RestoreState(const bool was_running)
@@ -293,9 +325,29 @@ void FifoManager::RunGpuLoop()
         // Run events from the CPU thread.
         AsyncRequests::GetInstance()->PullEvents();
 
+        // Keep an OpenXR headset fed while emulation is paused. The loop otherwise only wakes
+        // every 100 ms when idle; stay awake unless someone waits for it to settle.
+        if (RunPausedPresent() && m_gpu_loop_waiters.load() == 0)
+          m_gpu_mainloop.Wakeup();
+
+#ifdef ENABLE_VR
+        // VR frame interpolation replays the sealed frame only while the game runs.
+        VR::FrameInterpolation::SetEmulationRunning(m_emu_running_state.IsSet());
+#endif
+
         // Do nothing while paused
         if (!m_emu_running_state.IsSet())
           return;
+
+#ifdef ENABLE_VR
+        // A headset frame asked for a replay of the sealed game frame.
+        VR::FrameInterpolation::ServiceReplayRequest();
+        // A replay on a monitor waits for the display to show the previous one: look again soon
+        // rather than sleep until the next request, unless the CPU thread waits for this loop to
+        // settle (FlushGpu).
+        if (VR::FrameInterpolation::WaitsForDisplay() && m_gpu_loop_waiters.load() == 0)
+          m_gpu_mainloop.Wakeup();
+#endif
 
         if (m_use_deterministic_gpu_thread)
         {
@@ -305,8 +357,7 @@ void FifoManager::RunGpuLoop()
           // See comment in SyncGPU
           if (write_ptr > seen_ptr)
           {
-            m_video_buffer_read_ptr =
-                OpcodeDecoder::RunFifo(DataReader(m_video_buffer_read_ptr, write_ptr), nullptr);
+            m_video_buffer_read_ptr = RunOrDropFifo(m_video_buffer_read_ptr, write_ptr, nullptr);
             m_video_buffer_seen_ptr = write_ptr;
           }
         }
@@ -343,8 +394,8 @@ void FifoManager::RunGpuLoop()
                        distance);
 
             u8* write_ptr = m_video_buffer_write_ptr;
-            m_video_buffer_read_ptr = OpcodeDecoder::RunFifo(
-                DataReader(m_video_buffer_read_ptr, write_ptr), &cyclesExecuted);
+            m_video_buffer_read_ptr =
+                RunOrDropFifo(m_video_buffer_read_ptr, write_ptr, &cyclesExecuted);
 
             fifo.CPReadPointer.store(readPtr, std::memory_order_relaxed);
             fifo.CPReadWriteDistance.fetch_sub(GPFifo::GATHER_PIPE_SIZE, std::memory_order_seq_cst);
@@ -372,7 +423,11 @@ void FifoManager::RunGpuLoop()
             // leading the CPU thread to wait in Video_OutputXFB or Video_AccessEFB thus slowing
             // things down.
             AsyncRequests::GetInstance()->PullEvents();
-
+#ifdef ENABLE_VR
+            // A replay request is drawn between two chunks of the next game frame, as presents
+            // are.
+            VR::FrameInterpolation::ServiceReplayRequest();
+#endif
           }
 
           // fast skip remaining GPU time if fifo is empty
@@ -383,10 +438,20 @@ void FifoManager::RunGpuLoop()
               m_sync_wakeup_event.Set();
           }
 
+          if (VideoCommon::IsGPUDeviceLost()) [[unlikely]]
+            return;
+
           // The fifo is empty and it's unlikely we will get any more work in the near future.
           // Make sure VertexManager finishes drawing any primitives it has stored in it's buffer.
           g_vertex_manager->Flush();
           g_framebuffer_manager->RefreshPeekCache();
+          // Async EFB copies: deliver the ones the GPU finished while the CPU thread waits.
+          g_texture_cache->WriteCompletedEFBCopies();
+#ifdef ENABLE_VR
+          // Looking for the display again (above) with nothing else to do: let other threads run.
+          if (VR::FrameInterpolation::WaitsForDisplay())
+            Common::YieldCPU();
+#endif
         }
       },
       100);
@@ -397,7 +462,52 @@ void FifoManager::FlushGpu()
   if (!m_system.IsDualCoreMode() || m_use_deterministic_gpu_thread)
     return;
 
+  ++m_gpu_loop_waiters;
   m_gpu_mainloop.Wait();
+  --m_gpu_loop_waiters;
+}
+
+bool FifoManager::WantsPausedPresents() const
+{
+#ifdef ENABLE_VR
+  return g_presenter && !VideoCommon::IsGPUDeviceLost() && g_ActiveConfig.VRSessionActive() &&
+         VR::g_openxr && VR::g_openxr->IsSessionRunning() &&
+         Core::GetState(m_system) == Core::State::Paused;
+#else
+  return false;
+#endif
+}
+
+bool FifoManager::RunPausedPresent()
+{
+#ifdef ENABLE_VR
+  if (!WantsPausedPresents())
+    return false;
+
+  // About one present per display period. When the inline XR frame flow is used, Present()
+  // itself blocks in xrWaitFrame and no extra wait happens here.
+  const double period_ms = VR::g_openxr->GetNativeDisplayPeriodMs();
+  const u64 interval_us =
+      period_ms > 1.0 ? static_cast<u64>(period_ms * 1000.0) : 1'000'000 / 72;
+  const u64 now_us = Common::Timer::NowUs();
+  if (now_us < m_next_paused_present_us)
+  {
+    std::this_thread::sleep_for(
+        std::chrono::microseconds(std::min(m_next_paused_present_us - now_us, interval_us)));
+  }
+  m_next_paused_present_us = Common::Timer::NowUs() + interval_us;
+
+  bool presented = false;
+  Core::TryRunUnlessPausedAndLocked([&] {
+    if (!WantsPausedPresents())
+      return;
+    g_presenter->PresentWhilePaused();
+    presented = true;
+  });
+  return presented;
+#else
+  return false;
+#endif
 }
 
 void FifoManager::GpuMaySleep()
@@ -461,8 +571,8 @@ int FifoManager::RunGpuOnCpu(int ticks)
       }
       ReadDataFromFifo(fifo.CPReadPointer.load(std::memory_order_relaxed));
       u32 cycles = 0;
-      m_video_buffer_read_ptr = OpcodeDecoder::RunFifo(
-          DataReader(m_video_buffer_read_ptr, m_video_buffer_write_ptr), &cycles);
+      m_video_buffer_read_ptr =
+          RunOrDropFifo(m_video_buffer_read_ptr, m_video_buffer_write_ptr, &cycles);
       available_ticks -= cycles;
     }
 
@@ -487,6 +597,8 @@ int FifoManager::RunGpuOnCpu(int ticks)
     Common::FPU::LoadSIMDState();
   }
 
+  ServeVideoRequestsOnCPU();
+
   // Discard all available ticks as there is nothing to do any more.
   m_sync_ticks.store(std::min(available_ticks, 0));
 
@@ -496,6 +608,28 @@ int FifoManager::RunGpuOnCpu(int ticks)
 
   // Always wait at least for GPU_TIME_SLOT_SIZE cycles.
   return -available_ticks + GPU_TIME_SLOT_SIZE;
+}
+
+bool FifoManager::ServesVideoRequestsOnCPU() const
+{
+#ifdef ENABLE_VR
+  return !m_system.IsDualCoreMode() && VR::FrameInterpolation::IsActive();
+#else
+  return false;
+#endif
+}
+
+void FifoManager::ServeVideoRequestsOnCPU()
+{
+#ifdef ENABLE_VR
+  if (m_system.IsDualCoreMode() || !VR::FrameInterpolation::HasPendingRequest())
+    return;
+  // The video backend runs with the host's default SIMD state, not the game's.
+  Common::FPU::SaveSIMDState();
+  Common::FPU::LoadDefaultSIMDState();
+  VR::FrameInterpolation::ServiceReplayRequest();
+  Common::FPU::LoadSIMDState();
+#endif
 }
 
 void FifoManager::UpdateWantDeterminism(bool want)

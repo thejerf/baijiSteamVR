@@ -115,6 +115,16 @@ ln -sfn /sdk/mkspecs "$SDK_OVERLAY/usr/mkspecs"
 ln -sfn /sdk/lib/libexec "$SDK_OVERLAY/usr/lib/libexec"
 ln -sfn /sdk/lib/plugins "$SDK_OVERLAY/usr/lib/plugins"
 
+# Current KDE SDKs have no nested usr/ directory, but pkg-config files, the toolchain file and the
+# container image look below /sysroot/usr. Without these links X11 is silently left out.
+for entry in "$SDK/lib"/*; do
+  name="${entry##*/}"
+  [[ -e "$SDK/usr/lib/$name" || -L "$SDK_OVERLAY/usr/lib/$name" ]] || \
+    ln -s "/sdk/lib/$name" "$SDK_OVERLAY/usr/lib/$name"
+done
+[[ -e "$SDK/usr/share" || -L "$SDK_OVERLAY/usr/share" ]] || \
+  ln -s /sdk/share "$SDK_OVERLAY/usr/share"
+
 export CCACHE_DIR="$PWD/state/ccache-cross-sdk"
 mkdir -p "$CCACHE_DIR"
 
@@ -228,6 +238,7 @@ fi
       -DENABLE_ALSA=OFF \
       -DENABLE_SDL=ON \
       -DENABLE_EVDEV=ON \
+      -DENABLE_NOGUI=ON \
       -DENABLE_TESTS=OFF \
       -DENABLE_VR=ON \
       -DENABLE_VULKAN=ON \

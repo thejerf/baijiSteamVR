@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include <Windows.h>
+#include <windows.h>
 #endif
 
 #ifdef __linux__
@@ -20,7 +20,10 @@
 #include <QPushButton>
 #include <QWidget>
 
+#include "Common/CommonPaths.h"
 #include "Common/Config/Config.h"
+#include "Common/CrashReport.h"
+#include "Common/FileUtil.h"
 #include "Common/MsgHandler.h"
 #include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
@@ -47,9 +50,19 @@
 #include "UICommon/CommandLineParse.h"
 #include "UICommon/UICommon.h"
 
+#ifdef ENABLE_VR
+#include "VideoCommon/VR/VRAlerts.h"
+#endif
+
 static bool QtMsgAlertHandler(const char* caption, const char* text, bool yes_no,
                               Common::MsgType style)
 {
+#ifdef ENABLE_VR
+  // In the headset the dialog is not visible, and it would block this thread until answered.
+  if (VR::ShowAlertInHeadset(caption, text, yes_no, style))
+    return true;
+#endif
+
   const bool called_from_cpu_thread = Core::IsCPUThread();
   const bool called_from_gpu_thread = Core::IsGPUThread();
 
@@ -120,12 +133,27 @@ static bool QtMsgAlertHandler(const char* caption, const char* text, bool yes_no
 int main(int argc, char* argv[])
 {
 #ifdef _WIN32
-  const bool console_attached = AttachConsole(ATTACH_PARENT_PROCESS) != FALSE;
-  HANDLE stdout_handle = ::GetStdHandle(STD_OUTPUT_HANDLE);
-  if (console_attached && stdout_handle)
+  const HANDLE stdout_handle = ::GetStdHandle(STD_OUTPUT_HANDLE);
+  const HANDLE stderr_handle = ::GetStdHandle(STD_ERROR_HANDLE);
+
+  const bool is_invalid_stdout_handle =
+      stdout_handle == nullptr || stdout_handle == INVALID_HANDLE_VALUE;
+  const bool is_invalid_stderr_handle =
+      stderr_handle == nullptr || stderr_handle == INVALID_HANDLE_VALUE;
+
+  // If we already have a console don't try to use one from our parent. This happens when running
+  // Dolphin using `Git Bash`.
+  if (is_invalid_stdout_handle && is_invalid_stderr_handle)
   {
-    freopen("CONOUT$", "w", stdout);
-    freopen("CONOUT$", "w", stderr);
+    // See if the parent process has a console we can use (which happens when Dolphin is launched
+    // via `Command Prompt` or `PowerShell`). If this fails Dolphin was probably launched via the
+    // GUI, in which case we don't want a console anyway.
+    const bool attached_to_parent_console = AttachConsole(ATTACH_PARENT_PROCESS) != FALSE;
+    if (attached_to_parent_console)
+    {
+      static_cast<void>(freopen("CONOUT$", "w", stdout));
+      static_cast<void>(freopen("CONOUT$", "w", stderr));
+    }
   }
 #endif
 
@@ -178,6 +206,7 @@ int main(int argc, char* argv[])
 
   UICommon::SetUserDirectory(static_cast<const char*>(options.get("user")));
   UICommon::CreateDirectories();
+  Common::InstallCrashReporter(File::GetUserPath(D_LOGS_IDX));
   UICommon::Init();
   Resources::Init();
   Settings::Instance().SetBatchModeEnabled(options.is_set("batch"));

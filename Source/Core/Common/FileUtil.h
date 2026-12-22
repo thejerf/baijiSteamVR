@@ -33,6 +33,8 @@ enum
   D_GAMESETTINGS_IDX,     // user-specified settings which override both the global and the default
                           // settings (per game)
   D_GAMESETTINGSVR_IDX,   // per-game VR settings/shader override INIs
+  D_VRPATCHES_IDX,        // VR game patches (Lua), one folder per game ID
+  D_REPORTS_IDX,          // Issue reports (Tools > Issue Report), one folder per game
   D_SKYLANDERS_IDX,
 
   D_MAPS_IDX,
@@ -194,7 +196,7 @@ bool CopyRegularFile(std::string_view source_path, std::string_view destination_
 bool CreateEmptyFile(const std::string& filename);
 
 // Recursive or non-recursive list of files and directories under directory.
-FSTEntry ScanDirectoryTree(std::string directory, bool recursive);
+FSTEntry ScanDirectoryTree(const std::string& directory, bool recursive);
 
 // deletes the given directory and anything under it. Returns true on success.
 bool DeleteDirRecursively(const std::string& directory);

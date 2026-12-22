@@ -33,8 +33,8 @@ enum class AspectMode : int
 enum class StereoMode : int
 {
   Off,
-  SBS,
-  TAB,
+  SideBySide,
+  TopAndBottom,
   Anaglyph,
   QuadBuffer,
   Passive,
@@ -71,6 +71,15 @@ enum class OpenXRPresentationMode : int
   Vulkan = 0,
   Immersive = 1,
   StereoScreen = 2,
+};
+
+// Controller button that opens and closes the in-game VR menu.
+enum class VRMenuToggleButton : int
+{
+  Disabled = 0,
+  LeftThumbstick = 1,
+  RightThumbstick = 2,
+  LeftMenu = 3,
 };
 
 enum class VRPassthroughCoverageMode : int
@@ -233,6 +242,9 @@ struct BackendInfo
 
 extern BackendInfo g_backend_info;
 
+// [Enhancements] FrameInterpolationRate: a replay at every refresh of the monitor.
+constexpr int FRAME_INTERPOLATION_AUTO = -1;
+
 // NEVER inherit from this class.
 struct VideoConfig final
 {
@@ -254,7 +266,12 @@ struct VideoConfig final
   float widescreen_heuristic_aspect_ratio_slop = 0.f;
   float widescreen_heuristic_standard_ratio = 0.f;
   float widescreen_heuristic_widescreen_ratio = 0.f;
-  bool bCrop = false;  // Aspect ratio controls.
+  bool bCropToAspectRatio = false;
+  bool bCropCustom = false;
+  int iCropCustomLeft = 0;
+  int iCropCustomTop = 0;
+  int iCropCustomRight = 0;
+  int iCropCustomBottom = 0;
   bool bShaderCache = false;
 
   // Enhancements
@@ -270,6 +287,9 @@ struct VideoConfig final
   bool bArbitraryMipmapDetection = false;
   float fArbitraryMipmapDetectionThreshold = 0;
   bool bHDR = false;
+  // Frame interpolation on a monitor: 0 (off), FRAME_INTERPOLATION_AUTO (every refresh of the
+  // monitor), or at most 90, 120 or 144 Hz.
+  int iFrameInterpolationRate = 0;
 
   // Color Correction
   struct
@@ -305,6 +325,7 @@ struct VideoConfig final
   bool bOverlayScissorStats = false;
   bool bOverlayShaderFlags = false;
   bool bOverlayShaderHunting = false;
+  bool bShowInternalResolution = false;
   bool bTexFmtOverlayEnable = false;
   bool bTexFmtOverlayCenter = false;
   bool bLogRenderTimeToFile = false;
@@ -349,6 +370,7 @@ struct VideoConfig final
   bool bFastDepthCalc = false;
   bool bVertexRounding = false;
   bool bVISkip = false;
+  bool bScreenRecordingCompatibility = false;  // See PruneUnusedDualSourceOutputs()
   int iEFBAccessTileSize = 0;
   int iSaveTargetId = 0;  // TODO: Should be dropped
   u32 iMissingColorValue = 0;
@@ -376,7 +398,7 @@ struct VideoConfig final
   // (e.g. a character's head for first-person view). Smoothing = fraction of the previous
   // camera position kept each frame (0 = hard lock to the element).
   bool vr_enable_camera_anchor = true;
-  float vr_camera_anchor_smoothing = 0.85f;
+  float vr_camera_anchor_smoothing = 0.0f;
   // Controller Anchor: reposition elements flagged by a ControllerAnchor override to a VR
   // controller (e.g. a sword on the right hand). Translation only; no smoothing (hands 1:1).
   bool vr_enable_controller_anchor = true;
@@ -389,8 +411,9 @@ struct VideoConfig final
   // them natively over each eye (like a Fullscreen override) instead of capturing them onto the
   // virtual screen. Downscaled copies always qualify; full-res copies only when blended.
   bool vr_auto_native_efb_effects = true;
-  // Render the whole game as a flat mono panel in the VR scene (StereoMode::Off), while the
-  // OpenXR session still runs. Used by the "Launch games in VR = off" cinema path on Quest.
+  // Show the whole game on a flat panel in the VR scene while the OpenXR session still runs:
+  // mono (StereoMode::Off), or with Dolphin's own stereoscopy, one image per eye. Used by the
+  // "Launch games in VR = off" cinema path on Quest.
   bool vr_flat_screen = false;
   // Render the game using classic SBS stereoscopy and submit it as a stereoscopic virtual screen
   // (two OpenXR quad layers). Bypasses the immersive per-eye reprojection path.
@@ -402,26 +425,73 @@ struct VideoConfig final
   float vr_head_locked_curvature = 0.0f;
   bool vr_dont_clear_screen = false;
   bool vr_load_custom_shaders = false;
-  bool vr_disable_cpu_cull = false;
+  bool vr_head_cpu_cull = true;
+  bool vr_nonblocking_efb_access = true;  // EFB peeks answer from the last completed readback
+  bool vr_async_efb_copies = false;       // EFB copies to RAM land when the GPU finishes them
+  bool vr_nonblocking_perf_queries = false;  // unfinished perf queries answered from last frame
+  bool vr_efb_copy_diagnostics = false;   // EFBCopyRAM: log lines
   OpenXRMirrorView vr_mirror_view = OpenXRMirrorView::BothEyes;
   OpenXRReferenceSpaceMode vr_reference_space_mode = OpenXRReferenceSpaceMode::Local;
   OpenXRTrackingMode vr_tracking_mode = OpenXRTrackingMode::Full6DoF;
   bool vr_use_openxr_play_space_center = false;
   bool vr_use_xr_pacing_thread = true;  // Dedicated xrWaitFrame/Begin/EndFrame thread + heartbeat
-  bool vr_eager_heartbeat = true;  // Fill every HMD slot vs pace to game (PC SSW/ASW)
   int vr_requested_refresh_rate = 0;  // Hz; 0 means no request to the OpenXR runtime
+  int vr_input_poll_hz = 250;           // XR input thread rate; 0 = once per frame
+  bool vr_perf_counters = false;  // Sample per-draw CPU timing into the backend VKPERF counters
+  bool vr_eager_heartbeat = true;  // Fill every HMD slot (Steam Frame) vs pace to game (PC SSW/ASW)
+  // VR frame interpolation: replays of the last game frame for every headset frame (see
+  // VR::FrameInterpolation), with its debug weight (< 0 = live), log line and replay dump, and the
+  // matcher's two diagnostics (no UI).
+  bool vr_frame_interpolation = false;
+  float vr_frame_interpolation_debug_weight = -1.0f;
+  bool vr_frame_interpolation_log = false;
+  bool vr_frame_interpolation_dump = false;
+  bool vr_frame_interpolation_camera_estimate = true;
+  bool vr_frame_interpolation_vertex_blends = true;
   bool vr_remove_bars = true;       // Expand scissor/viewport to remove cinematic letterbox bars
   bool vr_frame_size_from_xfb = true;  // Frame size from the XFB copy rect (off = legacy clears)
   bool vr_panes_on_screen = true;   // Route sub-screen 3D viewports (menu panes) to the screen
   bool vr_detect_render_targets = false;  // Exempt square render-to-texture passes from VR
   bool vr_ortho_scissor_fix = true;  // Expand scissor for orthographic VR draws
+  // Skip opaque untextured full-screen quads drawn behind the scene (depth-tested background
+  // fill, e.g. Phantasy Star Online). Reprojected in stereo they become an opaque near panel.
+  bool vr_skip_background_fill = false;
   bool vr_detect_skybox = false;     // Treat objects drawn at camera origin (0,0,0) as skyboxes
+  // How far a sky's origin may be from the camera across its up axis, in game units
+  // (GFX_VR_SKYBOX_MAX_OFFSET; along that axis, as far as its closest vertex).
+  float vr_skybox_max_offset = 0.0f;
+  // How far a sky in the level may be off the camera, as a fraction of its distance
+  // (GFX_VR_SKY_MAX_RELATIVE_OFFSET).
+  float vr_sky_max_relative_offset = 0.1f;
+  // In a frame with a 3D scene, the draws headed for the virtual screen are placed over the scene
+  // at this depth (game units), where the game's camera shows their place on the screen: markers,
+  // flares and crosshairs line up with what they mark (GFX_VR_SCENE_HUD_DEPTH; 0 = off).
+  float vr_scene_hud_depth = 0.0f;
+  // The 3D draws a game cuts with a window of its screen are drawn whole
+  // (GFX_VR_OPEN_SCENE_WINDOWS, VR::GetVRSceneWindow).
+  bool vr_open_scene_windows = false;
+  // An N64 game's horizontal field of view in Wii64 or the Virtual Console (GFX_VR_N64_FOV; 0 off).
+  float vr_n64_fov = 0.0f;
   bool vr_metroid_thermal_visor_fix = false;  // Preserve thermal EFB copy layers for MP1 Vulkan
   bool vr_metroid_d3d_thermal_palette_fix = false;  // Layered MP1 thermal palette conversion on D3D11
+  // Small EFB copies to RAM read where the left eye shows them (GFX_VR_GAZE_RAM_COPIES_*).
+  int vr_gaze_ram_copies = 0;
+  // Small EFB copies drawn back in place follow each eye (GFX_VR_PER_EYE_SCREEN_COPIES).
+  bool vr_per_eye_screen_copies = false;
+  // Screen-projected texture coordinates follow each eye (GFX_VR_PER_EYE_SCREEN_TEX_COORDS).
+  bool vr_per_eye_screen_tex_coords = true;
   bool vr_passthrough = false;  // Show the headset camera feed behind unrendered (transparent) areas
+  // Show the headset camera feed around the flat screen (GFX_VR_FLAT_SCREEN_PASSTHROUGH).
+  bool vr_flat_screen_passthrough = true;
   // Reveal EFB regions untouched by game color draws or clears. Off initializes coverage
   // opaque so only elements marked with Passthrough overrides make holes.
   bool vr_passthrough_remove_black_bg = true;
+  // The detected sky becomes a camera window (GFX_VR_PASSTHROUGH_SKY).
+  bool vr_passthrough_sky = false;
+  // Below its horizon too (GFX_VR_PASSTHROUGH_WHOLE_SKY, games in space).
+  bool vr_passthrough_whole_sky = false;
+  // Glows show over the camera feed (GFX_VR_PASSTHROUGH_GLOWS).
+  bool vr_passthrough_glows = false;
   // (Near-)black EFB color clears mark their region as unrendered instead of covered, so
   // menus and skyless scenes (games clear fullscreen to black every frame) reveal the
   // camera feed. Non-black clears always cover.
@@ -437,7 +507,7 @@ struct VideoConfig final
   float vr_resolution_scale = 1.0f;  // Eye swapchain size vs. HMD recommended resolution
   int vr_foveation_level = 0;   // XR_FB_foveation level: 0=off, 1=low, 2=medium, 3=high
   bool vr_foveation_dynamic = true;  // Let the runtime drop the foveation level when GPU load allows
-  bool vr_efb_foveation = false;  // Also foveate the EFB pass (hurts EFB-copy-heavy games)
+  bool vr_efb_foveation = false;  // Smart Foveated EFB: foveate EFB passes that measure faster
   // D3D only config, mostly to be merged into the above
   int iAdapter = 0;
 
@@ -448,8 +518,12 @@ struct VideoConfig final
   // Enable API validation layers, currently only supported with Vulkan.
   bool bEnableValidationLayer = false;
 
+  // D3D12 devices record DRED breadcrumbs and page faults ([VR] D3D12DRED).
+  bool vr_d3d12_dred = false;
+
   // Multithreaded submission, currently only supported with Vulkan.
   bool bBackendMultithreading = true;
+  bool bVulkanRecordingWorker = false;
 
   // Early command buffer execution interval in number of draws.
   // Currently only supported with Vulkan.
@@ -472,32 +546,50 @@ struct VideoConfig final
   VertexLoaderType vertex_loader_type;
 
   // Utility
+  // The 2-layer stereo EFB is rendered through VK_KHR_multiview: both views in one render pass,
+  // no geometry shader. Used by OpenXR stereo (the VS applies the per-eye HMD projection) and by
+  // the VR flat screen with Dolphin's own stereoscopy (the VS applies the per-view stereo
+  // offset). Desktop stereoscopy keeps the stereo GS. Multiview needs single-sampled targets.
+  // The shader host config, the EFB framebuffer state, the Vulkan EFB framebuffer and
+  // UseVSForLinePointExpand all derive from this, so they always agree.
+  bool UseStereoMultiview() const
+  {
+#ifdef ENABLE_VR
+    if (!vr_use_vulkan_multiview || !g_backend_info.bSupportsMultiview || iMultisamples != 1)
+      return false;
+    return stereo_mode == StereoMode::OpenXR || (vr_flat_screen && stereo_mode != StereoMode::Off);
+#else
+    return false;
+#endif
+  }
   bool UseVSForLinePointExpand() const
   {
     if (!g_backend_info.bSupportsVSLinePointExpand)
       return false;
-#ifdef ENABLE_VR
     // VK_KHR_multiview drops the GS stage entirely, so points/lines must be VS-expanded.
     // Must match ShaderHostConfig's vk_multiview bit exactly: on backends without multiview
-    // (D3D11/D3D12), OpenXR stereo still renders through the stereo GS, and forcing VS expand
+    // (D3D11/D3D12), stereo still renders through the stereo GS, and forcing VS expand
     // here desyncs the D3D12 GX root signature, which binds either the VS-expand CBV or the
     // GS CBV — every GS-bearing PSO then fails to build (E_INVALIDARG) and nothing draws.
-    if (stereo_mode == StereoMode::OpenXR && vr_use_vulkan_multiview &&
-        g_backend_info.bSupportsMultiview && iMultisamples == 1)
+    if (UseStereoMultiview())
       return true;
-#endif
     if (!g_backend_info.bSupportsGeometryShaders)
       return true;
     return bPreferVSForLinePointExpansion;
   }
   bool MultisamplingEnabled() const { return iMultisamples > 1; }
-  // True whenever game content is rendered/presented through OpenXR: immersive stereo, the flat
-  // mono panel path, or the classic-SBS stereoscopic virtual-screen path. Flat Vulkan output can
-  // separately run OpenXR for controller input without switching its renderer or presentation.
+  // True whenever an OpenXR session must run: per-eye stereo (StereoMode::OpenXR), the flat
+  // panel path (vr_flat_screen: stereo_mode is Off or one of Dolphin's own 3D modes), or the
+  // stereoscopic virtual screen (vr_stereo_screen). Flat Vulkan output can separately run OpenXR
+  // for controller input without switching its renderer or presentation. Use this for session
+  // lifecycle gates; keep VR stereo rendering on stereo_mode == OpenXR.
   bool VRSessionActive() const
   {
     return stereo_mode == StereoMode::OpenXR || vr_flat_screen || vr_stereo_screen;
   }
+  // The game is drawn as on a normal display and shown on a world-locked panel, mono or stereo:
+  // nothing that reprojects or skips draws for immersive VR applies.
+  bool VRPanelMode() const { return vr_flat_screen || vr_stereo_screen; }
   // Hold one head pose for every draw of a game frame, refreshed only at the XFB-copy
   // boundary. Required whenever ImmediateXFB is off: presentation then happens at VI
   // time, interleaved with the NEXT frame's draw stream, so a per-draw pose refresh
@@ -507,17 +599,37 @@ struct VideoConfig final
   bool VRLockHeadPosePerFrame() const { return !bImmediateXFB; }
   // VR passthrough (headset camera feed behind unrendered areas) is only meaningful
   // while rendering through OpenXR.
+  // It gates the EFB coverage target that gives the projection layer its alpha.
   bool VRPassthroughEnabled() const
   {
     return vr_passthrough && stereo_mode == StereoMode::OpenXR &&
            g_backend_info.bSupportsVRPassthroughCoverage &&
            (g_backend_info.vr_passthrough_coverage_sample_counts & iMultisamples) != 0;
   }
-  // A stereo virtual screen can use environment passthrough around its opaque quad without
-  // requiring EFB coverage rendering. Immersive VR uses the stricter coverage check above.
-  bool VRPassthroughBackgroundEnabled() const
+  // Flat screen passthrough: the room shows around the opaque panel, as in PPSSPP VR. Nothing
+  // in the game image is see-through, so no coverage target is needed and any backend works.
+  // It has its own setting, on by default, so the VR Passthrough setting is unchanged by it.
+  bool VRFlatPassthroughEnabled() const
   {
-    return vr_passthrough && (stereo_mode == StereoMode::OpenXR || vr_stereo_screen);
+    return vr_flat_screen_passthrough && vr_flat_screen && stereo_mode != StereoMode::OpenXR;
+  }
+  // Whether the headset's camera feed is composited behind the game layers at all.
+  bool VRPassthroughLayerActive() const
+  {
+    // The stereo virtual screen is opaque too, and follows the Passthrough setting.
+    return VRPassthroughEnabled() || VRFlatPassthroughEnabled() ||
+           (vr_passthrough && vr_stereo_screen);
+  }
+  // Quest Screen Recording Compatibility: drop the secondary (dual-source) fragment output from
+  // shaders whose blend state doesn't read it, as with BUG_BROKEN_DUAL_SOURCE_BLENDING. Dolphin
+  // otherwise writes it on every draw, and the Quest's Adreno driver faults on those unused
+  // outputs while Meta's recorder or casting runs (stock Android Dolphin included). Applies in
+  // stereo and flat modes; real passthrough keeps its tested setup, where the coverage
+  // attachment already avoids the fault.
+  bool PruneUnusedDualSourceOutputs() const
+  {
+    return bScreenRecordingCompatibility && g_backend_info.api_type == APIType::Vulkan &&
+           !VRPassthroughEnabled();
   }
   bool ExclusiveFullscreenEnabled() const
   {
@@ -525,7 +637,8 @@ struct VideoConfig final
   }
   bool UseGPUTextureDecoding() const
   {
-    return g_backend_info.bSupportsGPUTextureDecoding && bEnableGPUTextureDecoding;
+    return g_backend_info.bSupportsGPUTextureDecoding && bEnableGPUTextureDecoding &&
+           !bArbitraryMipmapDetection;
   }
   bool UseVertexRounding() const { return bVertexRounding && iEFBScale != 1; }
   bool ManualTextureSamplingWithCustomTextureSizes() const
@@ -561,3 +674,13 @@ extern VideoConfig g_ActiveConfig;
 // Called every frame.
 void UpdateActiveConfig();
 void CheckForConfigChanges();
+
+#ifdef ENABLE_VR
+// VR is set up but does not run in this game: its start failed, or the runtime ended the session.
+// Without a session the per-eye projection has no pose and every frame is black, so the active
+// config then renders as without VR: the game shows in the desktop window. Any thread; it takes
+// effect at the next UpdateActiveConfig (after every frame) and lasts until a game starts.
+// Not on Android: the Quest shows no window, and its GL context is headless.
+void SetVRStopped(bool stopped);
+bool IsVRStopped();
+#endif

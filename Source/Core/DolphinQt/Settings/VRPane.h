@@ -10,9 +10,10 @@ class ConfigBool;
 class ConfigFloatSlider;
 class ConfigSlider;
 class QCheckBox;
+class QGroupBox;
 class QLabel;
+class QLineEdit;
 class QPushButton;
-class CullingCodeFinderWidget;
 class ShaderHunterWidget;
 template <typename T>
 class ConfigChoiceMap;
@@ -37,6 +38,10 @@ private:
   void AddDescriptions();
   void OnEmulationStateChanged(Core::State state);
   void ResetGeneralSettings();
+#ifdef ENABLE_VR
+  QGroupBox* CreateAgentServerGroup();
+  void UpdateAgentServerStatus();
+#endif
 
   ConfigChoiceMap<OpenXRPresentationMode>* m_presentation_mode = nullptr;
   ConfigChoiceMap<OpenXRReferenceSpaceMode>* m_reference_space_mode = nullptr;
@@ -70,9 +75,14 @@ private:
   ConfigFloatSlider* m_head_locked_curvature = nullptr;
   QLabel* m_head_locked_curvature_value = nullptr;
   ConfigBool* m_dont_clear_screen = nullptr;
-  ConfigBool* m_disable_cpu_cull = nullptr;
+  ConfigBool* m_head_cpu_cull = nullptr;
+  ConfigBool* m_nonblocking_efb_access = nullptr;
+  ConfigBool* m_async_efb_copies = nullptr;
+  ConfigBool* m_nonblocking_perf_queries = nullptr;
   ConfigBool* m_ortho_scissor_fix = nullptr;
   ConfigBool* m_layered_palette_conversion_path = nullptr;
+  ConfigChoiceMap<int>* m_gaze_ram_copies = nullptr;
+  ConfigBool* m_per_eye_screen_copies = nullptr;
 #ifndef BAIJI_STEAMVR
   ConfigChoiceMap<OpenXRMirrorView>* m_mirror_view = nullptr;
 #endif
@@ -85,10 +95,12 @@ private:
   ConfigBool* m_panes_on_screen = nullptr;
   ConfigBool* m_detect_render_targets = nullptr;
   ConfigBool* m_detect_skybox = nullptr;
+  ConfigBool* m_skip_background_fill = nullptr;
   ConfigBool* m_use_vulkan_multiview = nullptr;
   ConfigBool* m_passthrough = nullptr;
   ConfigBool* m_passthrough_remove_black_bg = nullptr;
   ConfigBool* m_passthrough_remove_black_clears = nullptr;
+  ConfigBool* m_passthrough_sky = nullptr;
   ConfigFloatSlider* m_passthrough_scene_opacity = nullptr;
   QLabel* m_passthrough_scene_opacity_value = nullptr;
   ConfigChoiceMap<VRPassthroughCoverageMode>* m_passthrough_coverage_mode = nullptr;
@@ -100,6 +112,8 @@ private:
   ConfigBool* m_dynamic_foveation = nullptr;
   ConfigBool* m_foveate_efb = nullptr;
   ConfigBool* m_eager_heartbeat = nullptr;
+  ConfigBool* m_frame_interpolation = nullptr;
+  ConfigBool* m_frame_interpolation_log = nullptr;
   ConfigBool* m_exact_screen_depth = nullptr;
   ConfigBool* m_auto_native_efb_effects = nullptr;
   ConfigFloatSlider* m_hud_thickness = nullptr;
@@ -107,6 +121,8 @@ private:
   QPushButton* m_reset_general_settings = nullptr;
   ConfigBool* m_load_custom_shaders = nullptr;
   QCheckBox* m_debug_log_draws = nullptr;
-  QPointer<CullingCodeFinderWidget> m_culling_finder_widget;
+  ConfigBool* m_d3d12_dred = nullptr;
+  QLabel* m_agent_server_status = nullptr;
+  QLineEdit* m_agent_server_command = nullptr;
   QPointer<ShaderHunterWidget> m_shader_hunter_widget;
 };

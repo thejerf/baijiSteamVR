@@ -3,6 +3,8 @@
 
 #include "VideoCommon/ShaderCache.h"
 
+#include <utility>
+
 #include <fmt/format.h>
 
 #include "Common/Assert.h"
@@ -102,6 +104,13 @@ void ShaderCache::Reload()
   m_async_shader_compiler->ResizeWorkerThreads(g_ActiveConfig.GetShaderCompilerThreads());
 }
 
+void ShaderCache::Reload(const ShaderHostConfig& host_config)
+{
+  WaitForAsyncCompiler();
+  SetHostConfig(host_config);
+  Reload();
+}
+
 void ShaderCache::RetrieveAsyncShaders()
 {
   m_async_shader_compiler->RetrieveWorkItems();
@@ -179,11 +188,9 @@ const AbstractPipeline* ShaderCache::GetCoveragePipelineForUid(const GXPipelineU
   ps->logic_op_enable = false;
   ps->bounding_box = false;
   coverage_uid.depth_state.update_enable = false;
-  // Mirror the original draw's transparency: blended draws blend their coverage by the
-  // fragment alpha (see GetVRCoverageBlendState), opaque draws replace it.
-  coverage_uid.blending_state = uid.blending_state.blend_enable ?
-                                    RenderState::GetVRCoverageBlendState() :
-                                    RenderState::GetNoBlendingBlendState();
+  // Mirror the original draw's transparency (GetVRCoverageBlendState): opaque draws replace
+  // the coverage, alpha-blended ones blend it by the fragment alpha, others keep it.
+  coverage_uid.blending_state = RenderState::GetVRCoverageBlendState(uid.blending_state);
   return GetPipelineForUid(coverage_uid);
 }
 
@@ -195,12 +202,27 @@ const AbstractPipeline* ShaderCache::GetCoverageUberPipelineForUid(const GXUberP
   ps->no_dual_src = true;
   ps->uint_output = false;
   coverage_uid.depth_state.update_enable = false;
-  // Mirror the original draw's transparency: blended draws blend their coverage by the
-  // fragment alpha (see GetVRCoverageBlendState), opaque draws replace it.
-  coverage_uid.blending_state = uid.blending_state.blend_enable ?
-                                    RenderState::GetVRCoverageBlendState() :
-                                    RenderState::GetNoBlendingBlendState();
+  // Mirror the original draw's transparency (GetVRCoverageBlendState): opaque draws replace
+  // the coverage, alpha-blended ones blend it by the fragment alpha, others keep it.
+  coverage_uid.blending_state = RenderState::GetVRCoverageBlendState(uid.blending_state);
   return GetUberPipelineForUid(coverage_uid);
+}
+
+const AbstractPipeline* ShaderCache::GetDrawIdUberPipelineForUid(const GXUberPipelineUid& uid)
+{
+  GXUberPipelineUid id_uid = uid;
+  UberShader::pixel_ubershader_uid_data* const ps = id_uid.ps_uid.GetUidData();
+  ps->vr_draw_id = 1;
+  ps->vr_coverage_mode = VRPassthroughCoverageShaderMode::None;
+  ps->no_dual_src = 1;
+  ps->uint_output = 0;
+  // The index replaces the colour: no blending, no logic op. A draw that writes no colour shows
+  // nothing and writes no index either.
+  BlendingState blending = RenderState::GetNoBlendingBlendState();
+  blending.color_update = uid.blending_state.color_update.Value();
+  blending.alpha_update = uid.blending_state.alpha_update.Value();
+  id_uid.blending_state = blending;
+  return GetUberPipelineForUid(id_uid);
 }
 
 void ShaderCache::WaitForAsyncCompiler()
@@ -688,7 +710,7 @@ AbstractPipelineConfig ShaderCache::GetGXPipelineConfig(
     const AbstractShader* geometry_shader, const AbstractShader* pixel_shader,
     const RasterizationState& rasterization_state, const DepthState& depth_state,
     const BlendingState& blending_state, VRPassthroughCoverageShaderMode vr_coverage_mode,
-    AbstractPipelineUsage usage)
+    AbstractPipelineUsage usage, VRCoverageGlow vr_coverage_glow)
 {
   AbstractPipelineConfig config = {};
   config.usage = usage;
@@ -701,17 +723,28 @@ AbstractPipelineConfig ShaderCache::GetGXPipelineConfig(
   config.blending_state = blending_state;
   if (vr_coverage_mode == VRPassthroughCoverageShaderMode::MRT)
   {
-    // Blended draws blend their coverage by the fragment alpha (carried in the coverage
-    // output's .a) so transparent texels don't stamp full coverage; opaque draws replace.
-    config.additional_blending_state = blending_state.blend_enable ?
-                                           RenderState::GetVRCoverageBlendState() :
-                                           RenderState::GetNoBlendingBlendState();
+    // Alpha-blended draws blend their coverage by the fragment alpha (carried in the coverage
+    // output's .a) so transparent texels don't stamp full coverage; opaque draws replace it;
+    // additive and colour-only blends keep it (GetVRCoverageBlendState).
+    config.additional_blending_state = RenderState::GetVRCoverageBlendState(
+        blending_state, vr_coverage_glow == VRCoverageGlow::AddOne ||
+                            vr_coverage_glow == VRCoverageGlow::AddSrcAlpha);
     config.use_independent_blending = true;
     config.framebuffer_state = g_framebuffer_manager->GetEFBFramebufferState(true);
   }
   else if (vr_coverage_mode == VRPassthroughCoverageShaderMode::CoverageOnly)
   {
     config.framebuffer_state = g_framebuffer_manager->GetEFBCoverageFramebufferState();
+  }
+  else if (vr_coverage_mode == VRPassthroughCoverageShaderMode::Prepass)
+  {
+    // A draw whose coverage the prepass wrote targets the EFB without the coverage attachment:
+    // with dual-source blending, a render pass may have no more color attachments than
+    // maxFragmentDualSrcAttachments (1 on desktop GPUs), write mask or not. With it, the draw
+    // was undefined: on NVIDIA under multiview the right eye lost what was drawn before and
+    // after (Sonic Adventure DX's water: the sea, the sky). The prepass switches framebuffers
+    // around the draw anyway.
+    config.framebuffer_state = g_framebuffer_manager->GetEFBFramebufferState(false);
   }
   else
   {
@@ -769,7 +802,8 @@ ShaderCache::GetGXPipelineConfig(const GXPipelineUid& config_in)
 
   return GetGXPipelineConfig(config.vertex_format, vs, gs, ps, config.rasterization_state,
                              config.depth_state, config.blending_state,
-                             ps_uid.GetUidData()->vr_coverage_mode, AbstractPipelineUsage::GX);
+                             ps_uid.GetUidData()->vr_coverage_mode, AbstractPipelineUsage::GX,
+                             ps_uid.GetUidData()->vr_coverage_glow);
 }
 
 /// Edits the UID based on driver bugs and other special configurations
@@ -815,7 +849,8 @@ static GXUberPipelineUid ApplyDriverBugs(const GXUberPipelineUid& in)
     out.ps_uid.GetUidData()->no_dual_src = true;
   }
   else if (!g_backend_info.bSupportsDualSourceBlend ||
-           (DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DUAL_SOURCE_BLENDING) &&
+           ((DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DUAL_SOURCE_BLENDING) ||
+             g_ActiveConfig.PruneUnusedDualSourceOutputs()) &&
             !out.blending_state.RequiresDualSrc()))
   {
     out.blending_state.use_dual_src = false;
@@ -824,6 +859,16 @@ static GXUberPipelineUid ApplyDriverBugs(const GXUberPipelineUid& in)
 
   if (g_ActiveConfig.UseVSForLinePointExpand())
   {
+    // Without the dynamic vertex loader, only points and lines take the expanding variant, which
+    // reads its vertices from the vertex SSBO (no vertex input); triangles keep the attributes.
+    if (!g_backend_info.bSupportsDynamicVertexLoader &&
+        (in.rasterization_state.primitive == PrimitiveType::Points ||
+         in.rasterization_state.primitive == PrimitiveType::Lines))
+    {
+      out.vs_uid.GetUidData()->vs_expand = 1;
+      out.vertex_format = nullptr;
+    }
+
     // All primitives are expanded to triangles in the vertex shader
     PrimitiveType prim = g_backend_info.bSupportsPrimitiveRestart ? PrimitiveType::TriangleStrip :
                                                                     PrimitiveType::Triangles;
@@ -911,7 +956,9 @@ ShaderCache::InsertGXUberPipeline(const GXUberPipelineUid& config,
   {
     entry.first = std::move(pipeline);
 
-    if (g_ActiveConfig.bShaderCache)
+    // The disk cache's pipelines are all recreated at boot: the draw-ID ones (the agent's
+    // picks) are not worth that.
+    if (g_ActiveConfig.bShaderCache && !config.ps_uid.GetUidData()->vr_draw_id)
     {
       auto cache_data = entry.first->GetCacheData();
       if (!cache_data.empty())
@@ -1155,8 +1202,8 @@ void ShaderCache::QueuePipelineCompile(const GXPipelineUid& uid, u32 priority)
   class PipelineWorkItem final : public AsyncShaderCompiler::WorkItem
   {
   public:
-    PipelineWorkItem(ShaderCache* shader_cache_, const GXPipelineUid& uid_, u32 priority_)
-        : shader_cache(shader_cache_), uid(uid_), priority(priority_)
+    PipelineWorkItem(ShaderCache* shader_cache_, GXPipelineUid uid_, u32 priority_)
+        : shader_cache(shader_cache_), uid(std::move(uid_)), priority(priority_)
     {
       // Check if all the stages required for this pipeline have been compiled.
       // If not, this work item becomes a no-op, and re-queues the pipeline for the next frame.
@@ -1227,8 +1274,8 @@ void ShaderCache::QueueUberPipelineCompile(const GXUberPipelineUid& uid, u32 pri
   class UberPipelineWorkItem final : public AsyncShaderCompiler::WorkItem
   {
   public:
-    UberPipelineWorkItem(ShaderCache* shader_cache_, const GXUberPipelineUid& uid_, u32 priority_)
-        : shader_cache(shader_cache_), uid(uid_), priority(priority_)
+    UberPipelineWorkItem(ShaderCache* shader_cache_, GXUberPipelineUid uid_, u32 priority_)
+        : shader_cache(shader_cache_), uid(std::move(uid_)), priority(priority_)
     {
       // Check if all the stages required for this UberPipeline have been compiled.
       // If not, this work item becomes a no-op, and re-queues the UberPipeline for the next frame.

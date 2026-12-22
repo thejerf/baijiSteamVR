@@ -14,7 +14,7 @@
 #include "VideoCommon/VideoConfig.h"
 #include "VideoCommon/XFMemory.h"
 
-static constexpr u32 VERTEX_SHADER_CODE_VERSION = 21;
+static constexpr u32 VERTEX_SHADER_CODE_VERSION = 28;
 
 VertexShaderUid GetVertexShaderUid()
 {
@@ -25,52 +25,68 @@ VertexShaderUid GetVertexShaderUid()
   vertex_shader_uid_data* const uid_data = out.GetUidData();
   uid_data->code_version = VERTEX_SHADER_CODE_VERSION;
   uid_data->numTexGens = xfmem.numTexGen.numTexGens;
-  uid_data->components = VertexLoaderManager::g_current_components;
   uid_data->numColorChans = xfmem.numChan.numColorChans;
+
+  uid_data->components =
+      VertexLoaderManager::g_current_components & (VB_HAS_SHARED | VB_HAS_TEXMTXIDXALL);
+
+  // Move UV components into texcoord_elem_count
+  for (u32 i = 0; i < 8; i++)
+  {
+    if (VertexLoaderManager::g_current_components & (VB_HAS_UV0 << i))
+    {
+      // Hardcode to 2 components (ApplyDriverBugs will replace this with an exact count if needed)
+      uid_data->texGenInfo[i].texcoord_elem_count = 2;
+    }
+  }
 
   GetLightingShaderUid(uid_data->lighting);
 
   // transform texcoords
   for (u32 i = 0; i < uid_data->numTexGens; ++i)
   {
-    auto& texinfo = uid_data->texMtxInfo[i];
+    auto& texinfo = uid_data->texGenInfo[i];
 
+    // sourcerow, inputform and texgentype each have an extra bit that gets ignored later.
+    // Validate and eliminate them now to save space in the UID.
+    ASSERT(xfmem.texMtxInfo[i].sourcerow <= SourceRow::Tex7);
     texinfo.sourcerow = xfmem.texMtxInfo[i].sourcerow;
-    texinfo.texgentype = xfmem.texMtxInfo[i].texgentype;
-    texinfo.inputform = xfmem.texMtxInfo[i].inputform;
 
+    texinfo.inputform = xfmem.texMtxInfo[i].inputform == TexInputForm::ABC1 ? TexInputForm::ABC1 :
+                                                                              TexInputForm::AB11;
+    auto texgentype = xfmem.texMtxInfo[i].texgentype;
     // first transformation
-    switch (texinfo.texgentype)
+    switch (texgentype)
     {
+    default:
+    case TexGenType::Regular:
+      texinfo.is_regular_texgen = true;
+      texinfo.regular.projection = xfmem.texMtxInfo[i].projection;
+
+      // only put dualTexTrans_enabled in UID if we have at least one regular texgen.
+      uid_data->dualTexTrans_enabled = xfmem.dualTexTrans.enabled;
+
+      // CHECKME: does this only work for regular tex gen types?
+      if (uid_data->dualTexTrans_enabled)
+      {
+        texinfo.regular.postmtx_index = xfmem.postMtxInfo[i].index;
+        texinfo.regular.postmtx_normalize = xfmem.postMtxInfo[i].normalize;
+      }
+      break;
     case TexGenType::EmbossMap:  // calculate tex coords into bump map
+      texinfo.is_regular_texgen = false;
+      texinfo.other.texgentype = texgentype;
+
+      // transform the light dir into tangent space
+      texinfo.other.emboss_sourceshift = xfmem.texMtxInfo[i].embosssourceshift;
       if ((uid_data->components & (VB_HAS_TANGENT | VB_HAS_BINORMAL)) != 0)
-      {
-        // transform the light dir into tangent space
-        texinfo.embosslightshift = xfmem.texMtxInfo[i].embosslightshift;
-        texinfo.embosssourceshift = xfmem.texMtxInfo[i].embosssourceshift;
-      }
-      else
-      {
-        texinfo.embosssourceshift = xfmem.texMtxInfo[i].embosssourceshift;
-      }
+        texinfo.other.emboss_lightshift = xfmem.texMtxInfo[i].embosslightshift;
       break;
     case TexGenType::Color0:
     case TexGenType::Color1:
+      texinfo.is_regular_texgen = false;
+      texinfo.other.texgentype = texgentype;
       break;
-    case TexGenType::Regular:
-    default:
-      uid_data->texMtxInfo_n_projection |= static_cast<u32>(xfmem.texMtxInfo[i].projection.Value())
-                                           << i;
-      break;
-    }
-
-    uid_data->dualTexTrans_enabled = xfmem.dualTexTrans.enabled;
-    // CHECKME: does this only work for regular tex gen types?
-    if (uid_data->dualTexTrans_enabled && texinfo.texgentype == TexGenType::Regular)
-    {
-      auto& postInfo = uid_data->postMtxInfo[i];
-      postInfo.index = xfmem.postMtxInfo[i].index;
-      postInfo.normalize = xfmem.postMtxInfo[i].normalize;
     }
   }
 
@@ -166,10 +182,10 @@ static void WriteTexCoordTransforms(APIType api_type, const ShaderHostConfig& ho
 {
   for (u32 i = 0; i < uid_data->numTexGens; ++i)
   {
-    auto& texinfo = uid_data->texMtxInfo[i];
+    auto& texinfo = uid_data->texGenInfo[i];
     out.Write("vec3 dolphin_transform_texcoord{}(vec4 coord)\n", i);
     out.Write("{{\n");
-    if (texinfo.texgentype != TexGenType::Regular)
+    if (!texinfo.is_regular_texgen)
     {
       out.Write("\treturn vec3(coord.xyz);\n");
     }
@@ -179,7 +195,7 @@ static void WriteTexCoordTransforms(APIType api_type, const ShaderHostConfig& ho
       if ((uid_data->components & (VB_HAS_TEXMTXIDX0 << i)) != 0)
       {
         out.Write("\tint tmp = int(rawtex{}.z);\n", i);
-        if (static_cast<TexSize>((uid_data->texMtxInfo_n_projection >> i) & 1) == TexSize::STQ)
+        if (texinfo.regular.projection == TexSize::STQ)
         {
           out.Write("\tresult = vec3(dot(coord, " I_TRANSFORMMATRICES
                     "[tmp]), dot(coord, " I_TRANSFORMMATRICES
@@ -193,7 +209,7 @@ static void WriteTexCoordTransforms(APIType api_type, const ShaderHostConfig& ho
       }
       else
       {
-        if (static_cast<TexSize>((uid_data->texMtxInfo_n_projection >> i) & 1) == TexSize::STQ)
+        if (texinfo.regular.projection == TexSize::STQ)
         {
           out.Write("\tresult = vec3(dot(coord, " I_TEXMATRICES "[{}]), dot(coord, " I_TEXMATRICES
                     "[{}]), dot(coord, " I_TEXMATRICES "[{}]));\n",
@@ -209,14 +225,14 @@ static void WriteTexCoordTransforms(APIType api_type, const ShaderHostConfig& ho
       // CHECKME: does this only work for regular tex gen types?
       if (uid_data->dualTexTrans_enabled)
       {
-        auto& postInfo = uid_data->postMtxInfo[i];
+        auto postmtx_index = texinfo.regular.postmtx_index;
 
         out.Write("\tvec4 P0 = " I_POSTTRANSFORMMATRICES "[{}];\n"
                   "\tvec4 P1 = " I_POSTTRANSFORMMATRICES "[{}];\n"
                   "\tvec4 P2 = " I_POSTTRANSFORMMATRICES "[{}];\n",
-                  postInfo.index & 0x3f, (postInfo.index + 1) & 0x3f, (postInfo.index + 2) & 0x3f);
+                  postmtx_index & 0x3f, (postmtx_index + 1) & 0x3f, (postmtx_index + 2) & 0x3f);
 
-        if (postInfo.normalize)
+        if (texinfo.regular.postmtx_normalize)
           out.Write("\tresult = normalize(result);\n");
 
         // multiply by postmatrix
@@ -316,7 +332,7 @@ static void WriteVertexDefines(APIType, const ShaderHostConfig&,
 
   for (u32 i = 0; i < uid_data->numTexGens; i++)
   {
-    if ((uid_data->components & (VB_HAS_UV0 << i)) != 0)
+    if (uid_data->texGenInfo[i].texcoord_elem_count != 0)
     {
       out.Write("#define HAS_TEXTURE_COORD_{} 1\n", i);
     }
@@ -346,10 +362,42 @@ static void WriteEmulatedVertexBodyHeader(APIType api_type, const ShaderHostConf
   out.Write("}}\n");
 }
 
+bool UseMultiviewVS(APIType api_type, const ShaderHostConfig& host_config)
+{
+  return host_config.vk_multiview && (api_type == APIType::OpenGL || api_type == APIType::Vulkan);
+}
+
 bool UseVRMultiviewVSProjection(APIType api_type, const ShaderHostConfig& host_config)
 {
-  return host_config.vr_stereo && host_config.vk_multiview &&
-         (api_type == APIType::OpenGL || api_type == APIType::Vulkan);
+  return host_config.vr_stereo && UseMultiviewVS(api_type, host_config);
+}
+
+void GenerateMultiviewStereoOffset(ShaderCode& out)
+{
+  // Same formula and same place in the pipeline as the stereo GS: the offset scales with the
+  // vertex depth (w) around the convergence distance. GeometryShaderManager gives orthographic
+  // draws zero offsets, so 2D content stays on the screen plane.
+  out.Write("{{\n"
+            "\tfloat hoffset = (int(gl_ViewIndex) == 0) ? " I_STEREOPARAMS ".x : " I_STEREOPARAMS
+            ".y;\n"
+            "\to.pos.x += hoffset * (o.pos.w - " I_STEREOPARAMS ".z);\n"
+            "}}\n");
+}
+
+// The 2D branches of GenerateVRMultiviewVSProjection spread content by its depth (HUD thickness)
+// and, when the PS does not export the game's exact depth (Exact Screen Depth off), order it by a
+// small depth term. The GS path reads that depth after the VS's trailing viewport remap: the
+// backend convention, near = 1 and far = 0 (then 2z - 1 without clip control). ndc_z here is still
+// the console's (-1 at the near plane, 0 at the far plane): convert it the same way, or nearer
+// content sorts behind farther content (Super Mario Sunshine's episode screen hid its Shine Sprites
+// behind its background on the screen).
+static void WriteVRScreenBackendDepth(ShaderCode& out, const ShaderHostConfig& host_config)
+{
+  out.Write("\t\tfloat vr_backend_ndc_z = " I_PIXELCENTERCORRECTION
+            ".w - ndc_z * " I_PIXELCENTERCORRECTION ".z;\n");
+  if (!host_config.backend_clip_control)
+    out.Write("\t\tvr_backend_ndc_z = vr_backend_ndc_z * 2.0 - 1.0;\n");
+  out.Write("\t\tfloat vr_backend_ndc_z_clamped = clamp(vr_backend_ndc_z, -1.0, 1.0);\n");
 }
 
 // Multiview VR path: replace the projected o.pos with a per-eye HMD projection selected
@@ -362,9 +410,12 @@ bool UseVRMultiviewVSProjection(APIType api_type, const ShaderHostConfig& host_c
 // console-convention clip distances.
 void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
                                      const ShaderHostConfig& host_config,
-                                     std::string_view view_space_pos)
+                                     std::string_view view_space_pos, u32 num_texgens)
 {
   out.Write("\tbool vr_pos_replaced = false;\n");
+  // Screen Pane clip rectangle (cvr_pane_clip) as clip distances {left, right, bottom, top}.
+  // Positive (no clipping) unless a Screen Pane branch below sets them.
+  out.Write("\tfloat4 vr_pane_clip_dist = float4(1.0, 1.0, 1.0, 1.0);\n");
   out.Write("\t{{\n");
   out.Write("\tuint eye = gl_ViewIndex;\n");
   out.Write("\tbool right_eye = eye != 0u;\n");
@@ -380,10 +431,19 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
             ".w - pane_console_ndc_z * " I_PIXELCENTERCORRECTION ".z, -1.0, 1.0);\n");
   out.Write("\t\tfloat pane_reference_w = max(" I_HEAD_PARAMS ".w, 1.0e-4);\n");
   out.Write("\t\tfloat pane_depth_scale = max(pane_game_w / pane_reference_w, 0.001);\n");
+  // Depth strength: cvr_head_params.z = 1 - strength flattens the depth spread around the
+  // reference W (1 = the whole pane on the screen plane).
+  out.Write("\t\tif (" I_HEAD_PARAMS ".z > 0.0)\n");
+  out.Write("\t\t\tpane_depth_scale = pow(pane_depth_scale, 1.0 - " I_HEAD_PARAMS ".z);\n");
   out.Write("\t\tfloat ndc_x = o.pos.x / pane_game_w;\n");
   out.Write("\t\tfloat ndc_y = o.pos.y / pane_game_w;\n");
   out.Write("\t\tndc_x = ndc_x * " I_VR_PANE_REMAP ".x + " I_VR_PANE_REMAP ".z;\n");
   out.Write("\t\tndc_y = ndc_y * " I_VR_PANE_REMAP ".y + " I_VR_PANE_REMAP ".w;\n");
+  // Scaled by the depth scale, the distances are linear in panePos, so the clip stays exact
+  // along every edge whatever depth each vertex gets.
+  out.Write("\t\tvr_pane_clip_dist = float4(ndc_x - " I_VR_PANE_CLIP ".x, " I_VR_PANE_CLIP
+            ".y - ndc_x, ndc_y - " I_VR_PANE_CLIP ".z, " I_VR_PANE_CLIP
+            ".w - ndc_y) * pane_depth_scale;\n");
   out.Write("\t\tfloat4 panePos = float4(\n");
   out.Write("\t\t\tndc_x * " I_VR_SCREEN ".x * pane_depth_scale,\n");
   out.Write("\t\t\tndc_y * " I_VR_SCREEN ".y * pane_depth_scale,\n");
@@ -396,8 +456,7 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
   out.Write("\t\tfloat clip_x = dot(row0, panePos);\n");
   out.Write("\t\tfloat clip_y = dot(row1, panePos);\n");
   out.Write("\t\tfloat clip_w = -z_eye;\n");
-  out.Write("\t\tif (" I_STEREOPARAMS ".w > 2.5f && " I_STEREOPARAMS
-            ".w < 3.5f)\n");
+  out.Write("\t\tif (" I_STEREOPARAMS ".w > 2.5f && " I_STEREOPARAMS ".w < 3.5f)\n");
   out.Write("\t\t{{\n");
   out.Write("\t\t\tfloat clip_z = " I_VR_DEPTH ".x * z_eye + " I_VR_DEPTH ".y;\n");
   out.Write("\t\t\to.pos = float4(clip_x, clip_y, clip_z, clip_w);\n");
@@ -420,8 +479,14 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
   out.Write("\t\tfloat4 row0 = right_eye ? " I_EYE_PROJ "[2] : " I_EYE_PROJ "[0];\n");
   out.Write("\t\tfloat4 row1 = right_eye ? " I_EYE_PROJ "[3] : " I_EYE_PROJ "[1];\n");
   out.Write("\t\tfloat4 zrow = right_eye ? " I_VR_EYE_Z "[1] : " I_VR_EYE_Z "[0];\n");
+  // A scene draw cut by a window of the game's screen: planes through the game's camera, from
+  // its clip position here (o.pos, before the trailing pixel-centre fixups). See the GS path.
+  GenerateVRSceneScissorPlanes(out, "\t\t", "o.pos", false, "vr_pane_clip_dist");
   out.Write("\t\tfloat4 vp = {};\n", view_space_pos);
-  out.Write("\t\tvp.x *= " I_STEREOPARAMS ".x;\n");
+  // An orthographic draw put back in the scene (Scene handling) first. See the GS path.
+  GenerateVRSceneDepthPlacement(out, "\t\t", "vp");
+  // The game projection's X and Y signs (mirror mode, a Y-down view space). See the GS path.
+  out.Write("\t\tvp.xy *= " I_STEREOPARAMS ".xy;\n");
   // Skybox (Detect Skybox): cstereo.z is the world-position weight (1 = normal, 0 = skybox).
   // The per-eye position offset (IPD + head translation) is baked into the projection rows'
   // .w component and applies only because vp.w == 1; zeroing it renders rotation-only so the
@@ -432,6 +497,8 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
   out.Write("\t\tfloat clip_y = dot(row1, vp);\n");
   out.Write("\t\tfloat clip_w = -z_eye;\n");
   out.Write("\t\tfloat clip_z = " I_VR_DEPTH ".x * z_eye + " I_VR_DEPTH ".y;\n");
+  // A texgen that is the vertex's place on the game's screen (see the GS path).
+  GenerateVRScreenTexGen(out, "\t\t", "o", num_texgens);
   out.Write("\t\to.pos = float4(clip_x, clip_y, clip_z, clip_w);\n");
   out.Write("\t\to.pos.z = o.pos.w * " I_VR_DEPTH ".w - o.pos.z * " I_VR_DEPTH ".z;\n");
   // The trailing vr_depth capture is skipped for VR-replaced positions, so keep the
@@ -483,6 +550,10 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
 
   // Head-locked VR: 2D content on a virtual screen that follows head movements.
   out.Write("\telse if (" I_STEREOPARAMS ".w < -1.5f)\n\t{{\n");
+  // The game's clip W, which scales the final position (see GeometryShaderGen): a vertex behind
+  // the game's camera is clipped instead of folding back in front of the view.
+  out.Write("\t\tfloat vr_game_w = (abs(o.pos.w) > 1.0e-5) ? o.pos.w : "
+            "((o.pos.w < 0.0) ? -1.0e-5 : 1.0e-5);\n");
   if (api_type == APIType::Vulkan)
   {
     // Vulkan only guards the divide (w ~ 0 gives NaN/Inf and vanishing geometry);
@@ -500,10 +571,11 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
     out.Write("\t\tfloat ndc_z = o.pos.z / o.pos.w;\n");
   }
   out.Write("\t\tfloat ndc_z_clamped = clamp(ndc_z, -1.0, 1.0);\n");
+  WriteVRScreenBackendDepth(out, host_config);
   out.Write("\t\tfloat4 screenPos = float4(\n");
   out.Write("\t\t\tndc_x * " I_VR_SCREEN ".x,\n");
   out.Write("\t\t\tndc_y * " I_VR_SCREEN ".y,\n");
-  out.Write("\t\t\t-" I_VR_SCREEN ".z + ndc_z_clamped * " I_VR_DEPTH ".z,\n");
+  out.Write("\t\t\t-" I_VR_SCREEN ".z + vr_backend_ndc_z_clamped * " I_VR_DEPTH ".z,\n");
   out.Write("\t\t\t1.0);\n");
   out.Write("\t\tfloat curve = max(" I_HEAD_PARAMS ".x, 0.0);\n");
   out.Write("\t\tfloat horizontal = 0.5 * (ndc_x * ndc_x);\n");
@@ -517,11 +589,12 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
   out.Write("\t\to.pos.w = max(-screenPos.z, 0.001);\n");
   // Park the geometry mid-range; the real depth comes from the PS export (Exact Screen Depth),
   // with the tiny game-z term left as the legacy fallback ordering.
-  out.Write("\t\to.pos.z = o.pos.w * (0.5 + ndc_z_clamped * 0.0001);\n");
+  out.Write("\t\to.pos.z = o.pos.w * (0.5 + vr_backend_ndc_z_clamped * 0.0001);\n");
+  out.Write("\t\to.pos *= vr_game_w;\n");
   // Exact game depth for the PS depth export: remap the console-convention NDC (-1..0) to the
   // backend 0..1 convention, mirroring the trailing capture this branch suppresses.
-  out.Write("\t\to.vr_depth = clamp(" I_PIXELCENTERCORRECTION ".w - ndc_z_clamped * "
-            I_PIXELCENTERCORRECTION ".z, 0.0, 1.0);\n");
+  out.Write("\t\to.vr_depth = clamp(" I_PIXELCENTERCORRECTION
+            ".w - ndc_z_clamped * " I_PIXELCENTERCORRECTION ".z, 0.0, 1.0);\n");
   if (!host_config.backend_clip_control)
     out.Write("\t\to.pos.z = o.pos.z * 2.0 - o.pos.w;\n");
   out.Write("\t\to.pos.xy *= sign(" I_VR_PIXELCENTER ".xy * float2(1.0, -1.0));\n");
@@ -531,6 +604,8 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
 
   // Orthographic VR: place 2D content (HUD/menus/FMV) on a virtual screen plane.
   out.Write("\telse if (" I_STEREOPARAMS ".w < -0.5f)\n\t{{\n");
+  out.Write("\t\tfloat vr_game_w = (abs(o.pos.w) > 1.0e-5) ? o.pos.w : "
+            "((o.pos.w < 0.0) ? -1.0e-5 : 1.0e-5);\n");
   if (api_type == APIType::Vulkan)
   {
     // Vulkan only guards the divide (w ~ 0 gives NaN/Inf and vanishing geometry);
@@ -552,11 +627,15 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
   // {1,1,0,0} for normal fullscreen draws. Mirrors the GS Screen branch.
   out.Write("\t\tndc_x = ndc_x * " I_VR_PANE_REMAP ".x + " I_VR_PANE_REMAP ".z;\n");
   out.Write("\t\tndc_y = ndc_y * " I_VR_PANE_REMAP ".y + " I_VR_PANE_REMAP ".w;\n");
+  // Flat Screen Pane clip (wide open for other draws). X/Y are affine in screenPos, so exact.
+  out.Write("\t\tvr_pane_clip_dist = float4(ndc_x - " I_VR_PANE_CLIP ".x, " I_VR_PANE_CLIP
+            ".y - ndc_x, ndc_y - " I_VR_PANE_CLIP ".z, " I_VR_PANE_CLIP ".w - ndc_y);\n");
   out.Write("\t\tfloat ndc_z_clamped = clamp(ndc_z, -1.0, 1.0);\n");
+  WriteVRScreenBackendDepth(out, host_config);
   out.Write("\t\tfloat4 screenPos = float4(\n");
   out.Write("\t\t\tndc_x * " I_VR_SCREEN ".x,\n");
   out.Write("\t\t\tndc_y * " I_VR_SCREEN ".y,\n");
-  out.Write("\t\t\t-" I_VR_SCREEN ".z + ndc_z_clamped * " I_VR_DEPTH ".z,\n");
+  out.Write("\t\t\t-" I_VR_SCREEN ".z + vr_backend_ndc_z_clamped * " I_VR_DEPTH ".z,\n");
   out.Write("\t\t\t1.0);\n");
   out.Write("\t\tfloat4 row0 = right_eye ? " I_EYE_PROJ "[2] : " I_EYE_PROJ "[0];\n");
   out.Write("\t\tfloat4 row1 = right_eye ? " I_EYE_PROJ "[3] : " I_EYE_PROJ "[1];\n");
@@ -569,16 +648,27 @@ void GenerateVRMultiviewVSProjection(ShaderCode& out, APIType api_type,
   // Park the geometry mid-range and spread elements by their own game-space ortho z
   // (cvr_depth.y = Element Depth). With Exact Screen Depth on (the default) the PS overwrites
   // this with the game's original depth value; this remains as the legacy fallback.
-  out.Write("\t\to.pos.z = o.pos.w * (0.5 + ndc_z_clamped * " I_VR_DEPTH ".y);\n");
+  out.Write("\t\to.pos.z = o.pos.w * (0.5 + vr_backend_ndc_z_clamped * " I_VR_DEPTH ".y);\n");
+  // Scaled by the game's clip W like the head-locked branch above; the pane clip distances too,
+  // so they stay linear in the new position.
+  out.Write("\t\to.pos *= vr_game_w;\n");
+  out.Write("\t\tvr_pane_clip_dist *= vr_game_w;\n");
   // Exact game depth for the PS depth export: remap the console-convention NDC (-1..0) to the
   // backend 0..1 convention, mirroring the trailing capture this branch suppresses.
-  out.Write("\t\to.vr_depth = clamp(" I_PIXELCENTERCORRECTION ".w - ndc_z_clamped * "
-            I_PIXELCENTERCORRECTION ".z, 0.0, 1.0);\n");
+  out.Write("\t\to.vr_depth = clamp(" I_PIXELCENTERCORRECTION
+            ".w - ndc_z_clamped * " I_PIXELCENTERCORRECTION ".z, 0.0, 1.0);\n");
   if (!host_config.backend_clip_control)
     out.Write("\t\to.pos.z = o.pos.z * 2.0 - o.pos.w;\n");
   out.Write("\t\to.pos.xy *= sign(" I_VR_PIXELCENTER ".xy * float2(1.0, -1.0));\n");
   out.Write("\t\to.pos.xy = o.pos.xy - o.pos.w * " I_VR_PIXELCENTER ".xy;\n");
   out.Write("\t\tvr_pos_replaced = true;\n");
+  out.Write("\t}}\n");
+  // Fullscreen, moved in each eye (cstereo.w == 0.25, PerEyeScreenCopies): the eye's NDC offset
+  // is in its first projection row. The position keeps the console's convention: the trailing
+  // fixups still apply.
+  out.Write("\telse if (" I_STEREOPARAMS ".w > 0.125f)\n\t{{\n");
+  out.Write("\t\to.pos.xy += (right_eye ? " I_EYE_PROJ "[2].xy : " I_EYE_PROJ
+            "[0].xy) * o.pos.w;\n");
   out.Write("\t}}\n");
   out.Write("\t}}\n");
 }
@@ -597,8 +687,8 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
   ShaderCode input_extract;
 
   // VK_KHR_multiview path: the VS reads gl_ViewIndex (0/1) to select the per-eye
-  // HMD projection. The extension must be declared at the top of the GLSL source.
-  if (UseVRMultiviewVSProjection(api_type, host_config))
+  // HMD projection or stereo offset. The extension must be declared at the top of the source.
+  if (UseMultiviewVS(api_type, host_config))
     out.Write("#extension GL_EXT_multiview : require\n");
 
   out.Write("{}", s_lighting_struct);
@@ -617,11 +707,10 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
   }
 
   // The GSBlock UBO is normally only consumed by the GS (and by VS when expanding
-  // line/point primitives). Under the multiview VR path the VS performs per-eye
-  // projection itself, so it must read the same uniforms.
-  const bool needs_gs_block = uid_data->vs_expand != VSExpand::None ||
-                              (host_config.vr_stereo && host_config.vk_multiview &&
-                               (api_type == APIType::OpenGL || api_type == APIType::Vulkan));
+  // line/point primitives). Under multiview the VS does the GS's per-eye work itself
+  // (VR projection or stereo offset), so it must read the same uniforms.
+  const bool needs_gs_block =
+      uid_data->vs_expand != VSExpand::None || UseMultiviewVS(api_type, host_config);
   if (needs_gs_block)
   {
     out.Write("UBO_BINDING(std140, 4) uniform GSBlock {{\n");
@@ -666,7 +755,7 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
     {
       const u32 has_texmtx = (uid_data->components & (VB_HAS_TEXMTXIDX0 << i));
 
-      if ((uid_data->components & (VB_HAS_UV0 << i)) != 0 || has_texmtx != 0)
+      if (uid_data->texGenInfo[i].texcoord_elem_count != 0 || has_texmtx != 0)
       {
         out.Write("ATTRIBUTE_LOCATION({:s}) in float{} rawtex{};\n", ShaderAttrib::TexCoord0 + i,
                   has_texmtx != 0 ? 3 : 2, i);
@@ -723,30 +812,25 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
     }
     for (int i = 0; i < 8; i++)
     {
-      if (uid_data->components & (VB_HAS_UV0 << i))
+      switch (uid_data->texGenInfo[i].texcoord_elem_count)
       {
-        u32 ncomponents = (uid_data->texcoord_elem_count >> (2 * i)) & 3;
-        if (ncomponents < 2)
-        {
-          out.Write("  float tex{};\n", i);
-          input_extract.Write("float3 rawtex{0} = float3(i.tex{0}, 0.0f, 0.0f);\n", i);
-        }
-        else if (ncomponents == 2)
-        {
-          out.Write("  float tex{0}_0;\n"
-                    "  float tex{0}_1;\n",
-                    i);
-          input_extract.Write("float3 rawtex{0} = float3(i.tex{0}_0, i.tex{0}_1, 0.0f);\n", i);
-        }
-        else
-        {
-          out.Write("  float tex{0}_0;\n"
-                    "  float tex{0}_1;\n"
-                    "  float tex{0}_2;\n",
-                    i);
-          input_extract.Write("float3 rawtex{0} = float3(i.tex{0}_0, i.tex{0}_1, i.tex{0}_2);\n",
-                              i);
-        }
+      case 1:
+        out.Write("  float tex{};\n", i);
+        input_extract.Write("float3 rawtex{0} = float3(i.tex{0}, 0.0f, 0.0f);\n", i);
+        break;
+      case 2:
+        out.Write("  float tex{0}_0;\n"
+                  "  float tex{0}_1;\n",
+                  i);
+        input_extract.Write("float3 rawtex{0} = float3(i.tex{0}_0, i.tex{0}_1, 0.0f);\n", i);
+        break;
+      case 3:
+        out.Write("  float tex{0}_0;\n"
+                  "  float tex{0}_1;\n"
+                  "  float tex{0}_2;\n",
+                  i);
+        input_extract.Write("float3 rawtex{0} = float3(i.tex{0}_0, i.tex{0}_1, i.tex{0}_2);\n", i);
+        break;
       }
     }
     out.Write("}};\n\n"
@@ -759,8 +843,8 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
   {
     out.Write("VARYING_LOCATION(0) out VertexData {{\n");
     GenerateVSOutputMembers(out, api_type, uid_data->numTexGens, host_config,
-                            GetInterpolationQualifier(msaa, ssaa, true, false),
-                            ShaderStage::Vertex, true);
+                            GetInterpolationQualifier(msaa, ssaa, true, false), ShaderStage::Vertex,
+                            true);
     out.Write("}} vs;\n");
   }
   else
@@ -889,7 +973,7 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
 
   for (u32 i = 0; i < uid_data->numTexGens; ++i)
   {
-    auto& texinfo = uid_data->texMtxInfo[i];
+    auto& texinfo = uid_data->texGenInfo[i];
 
     out.Write("\t{{\n");
     out.Write("\t\tvec4 coord = vec4(0.0, 0.0, 1.0, 1.0);\n");
@@ -905,7 +989,9 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
       }
       break;
     case SourceRow::Colors:
-      ASSERT(texinfo.texgentype == TexGenType::Color0 || texinfo.texgentype == TexGenType::Color1);
+      ASSERT(!texinfo.is_regular_texgen);
+      ASSERT(texinfo.other.texgentype == TexGenType::Color0 ||
+             texinfo.other.texgentype == TexGenType::Color1);
       break;
     case SourceRow::BinormalT:
       if ((uid_data->components & VB_HAS_TANGENT) != 0)
@@ -920,9 +1006,8 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
       }
       break;
     default:
-      ASSERT(texinfo.sourcerow >= SourceRow::Tex0 && texinfo.sourcerow <= SourceRow::Tex7);
       u32 texnum = static_cast<u32>(texinfo.sourcerow) - static_cast<u32>(SourceRow::Tex0);
-      if ((uid_data->components & (VB_HAS_UV0 << (texnum))) != 0)
+      if (uid_data->texGenInfo[texnum].texcoord_elem_count != 0)
       {
         out.Write("\t\tcoord = vec4(rawtex{}.x, rawtex{}.y, 1.0, 1.0);\n", texnum, texnum);
       }
@@ -1025,7 +1110,15 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
   // flag suppresses the trailing depth-range/pixel-center fixups below to avoid
   // double-remapping.
   if (UseVRMultiviewVSProjection(api_type, host_config))
-    GenerateVRMultiviewVSProjection(out, api_type, host_config, "vertex_output.position");
+  {
+    GenerateVRMultiviewVSProjection(out, api_type, host_config, "vertex_output.position",
+                                    uid_data->numTexGens);
+    // The line/point expansion above offset the game's clip position, which the VR block
+    // replaced: offset the per-eye position by the same NDC amount, or the expanded quad folds
+    // back onto its line (Metroid Prime's map outlines and electric effects vanished).
+    if (uid_data->vs_expand != VSExpand::None)
+      out.Write("\tif (vr_pos_replaced)\n\t\to.pos.xy += offset * o.pos.w;\n");
+  }
 
   // clipPos/w needs to be done in pixel shader, not here
   if (!host_config.fast_depth_calc)
@@ -1050,10 +1143,22 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
     // replaced o.pos. This is what the working GS path does on Vulkan.
     if (UseVRMultiviewVSProjection(api_type, host_config))
     {
-      out.Write("if (vr_pos_replaced) {{\n"
-                "  clipDist0 = 1.0;\n"
-                "  clipDist1 = 1.0;\n"
-                "}}\n");
+      // On Vulkan the first two distances carry the Screen Pane clip's left/right edges
+      // (1.0 for other VR draws) and gl_ClipDistance[2..3] its bottom/top edges.
+      if (api_type == APIType::Vulkan)
+      {
+        out.Write("if (vr_pos_replaced) {{\n"
+                  "  clipDist0 = vr_pane_clip_dist.x;\n"
+                  "  clipDist1 = vr_pane_clip_dist.y;\n"
+                  "}}\n");
+      }
+      else
+      {
+        out.Write("if (vr_pos_replaced) {{\n"
+                  "  clipDist0 = 1.0;\n"
+                  "  clipDist1 = 1.0;\n"
+                  "}}\n");
+      }
     }
 
     // NOTE: under multiview the GS is gone for triangles — the VS itself writes
@@ -1148,6 +1253,11 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
               "}}\n");
   }
 
+  // Dolphin's own stereoscopy under multiview (VR flat screen): the per-view offset the stereo
+  // GS would apply to this output position.
+  if (UseMultiviewVS(api_type, host_config) && !host_config.vr_stereo)
+    GenerateMultiviewStereoOffset(out);
+
   if (host_config.backend_geometry_shaders)
   {
     AssignVSOutputMembers(out, "vs", "o", uid_data->numTexGens, host_config);
@@ -1175,6 +1285,11 @@ ShaderCode GenerateVertexShaderCode(APIType api_type, const ShaderHostConfig& ho
   {
     out.Write("gl_ClipDistance[0] = clipDist0;\n"
               "gl_ClipDistance[1] = clipDist1;\n");
+    if (api_type == APIType::Vulkan && UseVRMultiviewVSProjection(api_type, host_config))
+    {
+      out.Write("gl_ClipDistance[2] = vr_pane_clip_dist.z;\n"
+                "gl_ClipDistance[3] = vr_pane_clip_dist.w;\n");
+    }
   }
 
   // Vulkan NDC space has Y pointing down (right-handed NDC space).
@@ -1223,23 +1338,25 @@ void WriteVertexBody(APIType api_type, const ShaderHostConfig& host_config,
 
   for (u32 i = 0; i < uid_data->numTexGens; ++i)
   {
-    auto& texinfo = uid_data->texMtxInfo[i];
+    auto& texinfo = uid_data->texGenInfo[i];
 
-    switch (texinfo.texgentype)
+    auto texgentype = texinfo.is_regular_texgen ? TexGenType::Regular : texinfo.other.texgentype;
+
+    switch (texgentype)
     {
     case TexGenType::EmbossMap:  // calculate tex coords into bump map
 
       out.Write("\t{{\n");
       // transform the light dir into tangent space
       out.Write("\t\tvec3 ldir = normalize(" LIGHT_POS ".xyz - vertex_output.position.xyz);\n",
-                LIGHT_POS_PARAMS(texinfo.embosslightshift));
+                LIGHT_POS_PARAMS(texinfo.other.emboss_lightshift));
 
       out.Write("\t\tvec3 tangent = vertex_input.tangent * dolphin_normal_matrix();\n");
       out.Write("\t\tvec3 binormal = vertex_input.binormal * dolphin_normal_matrix();\n");
       out.Write("\t\tvertex_output.texture_coord_{}.xyz = vertex_output.texture_coord_{}.xyz + "
                 "vec3(dot(ldir, tangent), "
                 "dot(ldir, binormal), 0.0);\n",
-                i, texinfo.embosssourceshift);
+                i, texinfo.other.emboss_sourceshift);
       out.Write("\t}}\n");
       break;
     case TexGenType::Color0:

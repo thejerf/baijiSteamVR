@@ -4,29 +4,37 @@
 #include "DolphinQt/Settings/VRPane.h"
 
 #include <QCheckBox>
-#include <QGroupBox>
+#include <QClipboard>
 #include <QGridLayout>
+#include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QTabWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include "Common/Config/Config.h"
+#ifdef ENABLE_VR
+#include "Core/AgentServer/AgentServer.h"
+#endif
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
 #include "Core/System.h"
 
-#include "DolphinQt/Config/HideObjectAddEditDialog.h"
 #include "DolphinQt/Config/ConfigControls/ConfigBool.h"
 #include "DolphinQt/Config/ConfigControls/ConfigChoice.h"
 #include "DolphinQt/Config/ConfigControls/ConfigFloatSlider.h"
+#include "DolphinQt/Config/ConfigControls/ConfigInteger.h"
 #include "DolphinQt/Config/ConfigControls/ConfigSlider.h"
-#include "DolphinQt/Debugger/CullingCodeFinderWidget.h"
+#include "DolphinQt/Config/ConfigControls/ConfigText.h"
+#include "DolphinQt/Config/HideObjectAddEditDialog.h"
 #include "DolphinQt/Debugger/ShaderHunterWidget.h"
 #include "DolphinQt/Settings.h"
 #include "VideoCommon/HideObjectEngine.h"
@@ -193,6 +201,7 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
       new ConfigBool(tr("Reveal Unrendered Areas"), Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_BG);
   m_passthrough_remove_black_clears = new ConfigBool(
       tr("Remove Black EFB Clears"), Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_CLEARS);
+  m_passthrough_sky = new ConfigBool(tr("Sky as Passthrough"), Config::GFX_VR_PASSTHROUGH_SKY);
   m_passthrough_scene_opacity =
       new ConfigFloatSlider(Config::GFX_VR_PASSTHROUGH_SCENE_OPACITY_MIN,
                             Config::GFX_VR_PASSTHROUGH_SCENE_OPACITY_MAX,
@@ -405,7 +414,7 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
       tr("Controls how the VR pacing thread fills the headset's refresh rate when the game "
          "renders slower than the display.<br><br>"
          "<b>On</b> resubmits the last frame every headset refresh so every slot is filled. "
-         "Best for standalone runtimes with no motion smoothing (Quest). On PC, this also "
+         "Meant for standalone runtimes with no motion smoothing (Quest). On PC, this also "
          "prevents the runtime's own motion smoothing (SteamVR reprojection, Virtual Desktop "
          "SSW, Meta Link ASW) from engaging in the first place, which avoids that smoothing's "
          "own warping/ghosting artifacts — useful if you find those more distracting than the "
@@ -414,7 +423,22 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
          "motion smoothing can engage — this removes head-tracking judder on PC at the cost of "
          "possible smoothing artifacts.<br><br>"
          "Can be toggled while a game is running."));
-  framerate_layout->addWidget(m_eager_heartbeat, 3, 1, 1, 2);
+  framerate_layout->addWidget(m_eager_heartbeat, 4, 1, 1, 2);
+
+  m_frame_interpolation =
+      new ConfigBool(tr("Frame Interpolation"), Config::GFX_VR_FRAME_INTERPOLATION);
+  m_frame_interpolation->setToolTip(
+      tr("Gives every headset refresh (72, 90 or 120 Hz) a new image: the last game frame is "
+         "drawn again from the head pose of that refresh, with the moving objects and the camera "
+         "blended between the game's last two frames. The game still runs at its own rate, and "
+         "the scene is shown one game frame late.<br><br>"
+         "Costs one more drawing of the scene per headset refresh. When the GPU cannot keep up, "
+         "or a frame cannot be drawn again (pixels the game writes with the CPU, bounding box), "
+         "the headset shows the game's frames as without this option.<br><br>"
+         "Show FPS and the VR menu's Stats tab also display the images it shows per second "
+         "(IFPS).<br><br>"
+         "D3D12 and Vulkan (PC), without passthrough. Can be toggled while a game is running."));
+  framerate_layout->addWidget(m_frame_interpolation, 5, 1, 1, 2);
 
   m_clear_efb_slider = new ConfigSlider(Config::GFX_VR_CLEAR_EFB_MIN,
                                         Config::GFX_VR_CLEAR_EFB_MAX,
@@ -477,12 +501,13 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
   rendering_layout->addWidget(m_foveation_level, 3, 1);
   rendering_layout->addWidget(m_dynamic_foveation, 3, 2);
 
-  m_foveate_efb = new ConfigBool(tr("Foveate Game Render (EFB)"), Config::GFX_VR_EFB_FOVEATION);
+  m_foveate_efb = new ConfigBool(tr("Smart Foveated EFB"), Config::GFX_VR_EFB_FOVEATION);
   m_foveate_efb->setToolTip(
-      tr("Applies foveation to the game's own render pass, not just the eye buffers. Helps "
-         "games with long uninterrupted render passes, but hurts games that interrupt "
-         "rendering with many EFB copies per frame (it forces tiled GPUs out of direct "
-         "rendering mode). Leave off unless a specific game benefits."));
+      tr("Also foveates the game's own render passes (the EFB), not just the eye buffers "
+         "(Vulkan). Each pass is tried with and without foveation and keeps it only where the "
+         "frame renders faster, counting its effect on the passes after it. The results are "
+         "remembered per game and re-checked as scenes change. Takes effect on the next "
+         "launch."));
   rendering_layout->addWidget(m_foveate_efb, 4, 1, 1, 2);
 
   // Exact Screen Depth
@@ -510,7 +535,8 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
          "screen. Detected draws render natively over each eye instead, exactly as if they had "
          "a manual Fullscreen override.<br><br>"
          "Genuine 2D content that samples a frame copy opaquely (e.g. a frozen pause-menu "
-         "background) stays on the virtual screen. Disable this if a game's 2D element is "
+         "background) stays on the virtual screen, unless the game draws the copy back where it "
+         "took it, in the same frame, to restore it. Disable this if a game's 2D element is "
          "misdetected and leaves the screen.<br><br>"
          "When Immersive VR is selected, this option is locked on."));
   virtual_screen_layout->addWidget(m_auto_native_efb_effects, 2, 0, 1, 3);
@@ -569,8 +595,13 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
 
   m_dont_clear_screen =
       new ConfigBool(tr("Don't Clear Screen"), Config::GFX_VR_DONT_CLEAR_SCREEN);
-  m_disable_cpu_cull =
-      new ConfigBool(tr("Disable CPU Culling in VR"), Config::GFX_VR_DISABLE_CPU_CULL);
+  m_head_cpu_cull = new ConfigBool(tr("Head-Rotated CPU Culling"), Config::GFX_VR_HEAD_CPU_CULL);
+  m_nonblocking_efb_access =
+      new ConfigBool(tr("Non-Blocking EFB Reads"), Config::GFX_VR_NONBLOCKING_EFB_ACCESS);
+  m_async_efb_copies =
+      new ConfigBool(tr("Non-Blocking EFB Copies"), Config::GFX_VR_ASYNC_EFB_COPIES);
+  m_nonblocking_perf_queries =
+      new ConfigBool(tr("Non-Blocking Perf Queries"), Config::GFX_VR_NONBLOCKING_PERF_QUERIES);
   m_remove_bars = new ConfigBool(tr("Remove Cinematic Bars"), Config::GFX_VR_REMOVE_BARS);
   m_frame_size_from_xfb =
       new ConfigBool(tr("Frame Size from XFB Copy"), Config::GFX_VR_FRAME_SIZE_FROM_XFB);
@@ -593,6 +624,8 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
   m_ortho_scissor_fix =
       new ConfigBool(tr("Ortho Scissor Fix"), Config::GFX_VR_ORTHO_SCISSOR_FIX);
   m_detect_skybox = new ConfigBool(tr("Detect Skybox"), Config::GFX_VR_DETECT_SKYBOX);
+  m_skip_background_fill =
+      new ConfigBool(tr("Skip Background Fill"), Config::GFX_VR_SKIP_BACKGROUND_FILL);
   m_layered_palette_conversion_path =
       new ConfigBool(tr("Layered Palette Conversion Path"),
                      Config::GFX_VR_METROID_THERMAL_VISOR_FIX);
@@ -605,17 +638,33 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
             update_layered_palette_conversion_path(checked);
           });
   update_layered_palette_conversion_path(m_layered_palette_conversion_path->isChecked());
+  m_gaze_ram_copies = new ConfigChoiceMap<int>(
+      {{tr("Off"), Config::GFX_VR_GAZE_RAM_COPIES_OFF},
+       {tr("Reticle on a Head-Locked HUD"), Config::GFX_VR_GAZE_RAM_COPIES_HEAD},
+       {tr("Reticle in the 3D Scene"), Config::GFX_VR_GAZE_RAM_COPIES_VIEW}},
+      Config::GFX_VR_GAZE_RAM_COPIES);
+  auto* gaze_ram_copies_layout = new QHBoxLayout;
+  gaze_ram_copies_layout->addWidget(new QLabel(tr("Screen Read-Backs:")));
+  gaze_ram_copies_layout->addWidget(m_gaze_ram_copies, 1);
+  m_per_eye_screen_copies =
+      new ConfigBool(tr("Screen Copies Follow Each Eye"), Config::GFX_VR_PER_EYE_SCREEN_COPIES);
 
   hacks_group_layout->addWidget(m_use_vulkan_multiview);
   hacks_group_layout->addWidget(m_dont_clear_screen);
-  hacks_group_layout->addWidget(m_disable_cpu_cull);
+  hacks_group_layout->addWidget(m_head_cpu_cull);
+  hacks_group_layout->addWidget(m_nonblocking_efb_access);
+  hacks_group_layout->addWidget(m_async_efb_copies);
+  hacks_group_layout->addWidget(m_nonblocking_perf_queries);
   hacks_group_layout->addWidget(m_remove_bars);
   hacks_group_layout->addWidget(m_frame_size_from_xfb);
   hacks_group_layout->addWidget(m_panes_on_screen);
   hacks_group_layout->addWidget(m_detect_render_targets);
   hacks_group_layout->addWidget(m_ortho_scissor_fix);
   hacks_group_layout->addWidget(m_detect_skybox);
+  hacks_group_layout->addWidget(m_skip_background_fill);
   hacks_group_layout->addWidget(m_layered_palette_conversion_path);
+  hacks_group_layout->addLayout(gaze_ram_copies_layout);
+  hacks_group_layout->addWidget(m_per_eye_screen_copies);
   hack_layout->addWidget(hacks_group);
   hack_layout->addWidget(framerate_group);
 
@@ -630,13 +679,16 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
 
   passthrough_layout->addWidget(m_passthrough_remove_black_bg, 0, 0, 1, 3);
   passthrough_layout->addWidget(m_passthrough_remove_black_clears, 1, 0, 1, 3);
+  passthrough_layout->addWidget(m_passthrough_sky, 2, 0, 1, 3);
   passthrough_layout->addWidget(
-      new ConfigFloatLabel(tr("Scene Opacity:"), m_passthrough_scene_opacity), 2, 0);
-  passthrough_layout->addWidget(m_passthrough_scene_opacity, 2, 1);
-  passthrough_layout->addWidget(m_passthrough_scene_opacity_value, 2, 2);
-  passthrough_layout->addWidget(new QLabel(tr("Coverage Mode:")), 3, 0);
-  passthrough_layout->addWidget(m_passthrough_coverage_mode, 3, 1, 1, 2);
+      new ConfigFloatLabel(tr("Scene Opacity:"), m_passthrough_scene_opacity), 3, 0);
+  passthrough_layout->addWidget(m_passthrough_scene_opacity, 3, 1);
+  passthrough_layout->addWidget(m_passthrough_scene_opacity_value, 3, 2);
+  passthrough_layout->addWidget(new QLabel(tr("Coverage Mode:")), 4, 0);
+  passthrough_layout->addWidget(m_passthrough_coverage_mode, 4, 1, 1, 2);
 #if defined(_WIN32)
+  // VR stereo passthrough needs Vulkan's coverage target. The flat screen has its own
+  // passthrough, on by default and changed from the in-game VR menu.
   const auto update_passthrough_backend = [passthrough_group] {
     passthrough_group->setEnabled(Config::Get(Config::MAIN_GFX_BACKEND) == "Vulkan");
   };
@@ -704,31 +756,9 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
   });
   tools_layout->addWidget(shader_hunter_btn, 1, 0);
 
-  auto* culling_finder_btn = new QPushButton(tr("Culling Code Finder"));
-  connect(culling_finder_btn, &QPushButton::clicked, this, [this] {
-    const std::string game_id = SConfig::GetInstance().GetGameID();
-    if (game_id.empty() || game_id == "00000000")
-    {
-      QMessageBox::information(this, tr("No Game Running"),
-                               tr("Start a game before searching for culling codes."));
-      return;
-    }
-
-    if (m_culling_finder_widget)
-    {
-      m_culling_finder_widget->show();
-      m_culling_finder_widget->raise();
-      m_culling_finder_widget->activateWindow();
-      return;
-    }
-
-    m_culling_finder_widget = new CullingCodeFinderWidget(this);
-    m_culling_finder_widget->setAttribute(Qt::WA_DeleteOnClose, true);
-    m_culling_finder_widget->show();
-    connect(m_culling_finder_widget, &QObject::destroyed, this,
-            [this] { m_culling_finder_widget = nullptr; });
-  });
-  tools_layout->addWidget(culling_finder_btn, 2, 0);
+#ifdef ENABLE_VR
+  auto* agent_group = CreateAgentServerGroup();
+#endif
 
   auto* debug_group = new QGroupBox(tr("Debug"));
   auto* debug_layout = new QGridLayout;
@@ -750,9 +780,23 @@ VRPane::VRPane(QWidget* parent) : QWidget(parent)
           [](bool checked) { ShaderHunter::GetInstance().SetDebugLogging(checked); });
   debug_layout->addWidget(m_debug_log_draws, 2, 0, 1, 2);
 
+  m_d3d12_dred = new ConfigBool(tr("D3D12 GPU Fault Report (DRED)"), Config::GFX_VR_D3D12_DRED);
+  debug_layout->addWidget(m_d3d12_dred, 3, 0, 1, 2);
+
+  m_frame_interpolation_log =
+      new ConfigBool(tr("Log Frame Interpolation"), Config::GFX_VR_FRAME_INTERPOLATION_LOG);
+  m_frame_interpolation_log->setToolTip(
+      tr("Writes an XRInterp line to the log every second: frames recorded, frames that could not "
+         "be drawn again and why, replays and their cost.<br><br>Open Log Configuration and "
+         "enable INFO for OpenXR to see it."));
+  debug_layout->addWidget(m_frame_interpolation_log, 4, 0, 1, 2);
+
   general_layout->addStretch();
   hack_layout->addStretch();
   tools_tab_layout->addWidget(tools_group);
+#ifdef ENABLE_VR
+  tools_tab_layout->addWidget(agent_group);
+#endif
   tools_tab_layout->addWidget(debug_group);
   tools_tab_layout->addStretch();
 
@@ -778,9 +822,12 @@ void VRPane::AddDescriptions()
       "requires restarting emulation."
       "<br><br><dolphin_emphasis>If unsure, use Auto.</dolphin_emphasis>");
   static constexpr char TR_USE_VULKAN_MULTIVIEW_DESCRIPTION[] = QT_TR_NOOP(
-      "Uses Vulkan multiview for OpenXR stereo rendering when the GPU and runtime support it."
+      "Uses Vulkan multiview for OpenXR stereo rendering, and for the 3D of the Flat Screen, "
+      "when the GPU and runtime support it."
       "<br><br>This renders both eyes through a multiview render pass instead of using "
       "geometry-shader stereo expansion, which can be much faster on Quest/Adreno."
+      "<br><br>NVIDIA GPUs older than the GeForce 16 and RTX 20 series always use the geometry "
+      "shader: their driver renders the right eye wrongly with multiview."
       "<br><br>This setting only affects the Vulkan backend and requires restarting emulation."
       "<br><br><dolphin_emphasis>If unsure on Quest, leave this checked.</dolphin_emphasis>");
   static constexpr char TR_UNITS_PER_METER_DESCRIPTION[] = QT_TR_NOOP(
@@ -812,6 +859,18 @@ void VRPane::AddDescriptions()
       "<br><br>None disables both head rotation and position tracking."
       "<br><br>This only affects the emulated VR camera; OpenXR still receives frames normally."
       "<br><br><dolphin_emphasis>If unsure, use 6DoF.</dolphin_emphasis>");
+  static constexpr char TR_D3D12_DRED_DESCRIPTION[] = QT_TR_NOOP(
+      "Creates the D3D12 device with DRED (Device Removed Extended Data): the GPU makes a small "
+      "write after each operation (auto-breadcrumbs) and tracks page faults."
+      "<br><br>When the GPU device is lost (a driver reset), the report written to "
+      "User/Logs/gpu-lost-&lt;time&gt;.txt then lists the operations the GPU had not finished "
+      "and the allocations at the faulting address. Without it, the report has the removal "
+      "reason and the first logged errors only."
+      "<br><br>Slows the GPU down a lot: each operation waits for the one before. In VR, a game "
+      "with many draws can take several times its normal GPU time at any resolution (Sonic "
+      "Adventure DX: 5 ms a frame instead of 0.6). Only for tracking a GPU crash; only affects "
+      "the D3D12 backend, and takes effect the next time emulation starts."
+      "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
   static constexpr char TR_LEAN_BACK_ANGLE_DESCRIPTION[] = QT_TR_NOOP(
       "Applies a constant pitch offset (in degrees) to the VR camera."
       "<br><br>Use this to compensate games where the default viewpoint feels tilted."
@@ -851,11 +910,38 @@ void VRPane::AddDescriptions()
       "looking outside the rendered area. Enable this if clearing causes visual glitches "
       "in specific games."
       "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
-  static constexpr char TR_DISABLE_CPU_CULL_DESCRIPTION[] = QT_TR_NOOP(
-      "Disables CPU-side primitive culling when OpenXR VR is active."
-      "<br><br>This may fix missing geometry in some games at the cost of a small performance hit."
-       "<br><br>This only affects BaijiSteamVR's CPU culling optimization. It does not override "
-      "the game's own backface culling state.");
+  static constexpr char TR_HEAD_CPU_CULL_DESCRIPTION[] = QT_TR_NOOP(
+      "Skips draw calls that are entirely outside the view cone that follows your head, before "
+      "they reach the GPU. Draws that may end up on the virtual screen or head-locked are only "
+      "skipped when they are also outside the game's own view."
+      "<br><br>Reduces CPU load in open areas, most noticeably on standalone headsets. BaijiSteamVR's "
+      "regular CPU culling (per-game CPUCull) is not used in VR: it tests against the game's "
+      "camera and would cut holes into the view when you look around."
+      "<br><br><dolphin_emphasis>If unsure, leave this checked.</dolphin_emphasis>");
+  static constexpr char TR_NONBLOCKING_EFB_ACCESS_DESCRIPTION[] = QT_TR_NOOP(
+      "When a game reads the frame buffer from the CPU (EFB access, such as Super Mario Galaxy's "
+      "depth reads), answers from the last readback the GPU has completed instead of waiting for "
+      "the newest one. An answer can be up to about a frame old."
+      "<br><br>Removes the GPU stall that keeps Super Mario Galaxy below full speed in VR. "
+      "Uncheck it if an effect driven by such reads (lens flares, cursors, visibility tests) "
+      "misbehaves in a game."
+      "<br><br><dolphin_emphasis>If unsure, leave this checked.</dolphin_emphasis>");
+  static constexpr char TR_ASYNC_EFB_COPIES_DESCRIPTION[] = QT_TR_NOOP(
+      "When a game waits for its EFB copies to reach emulated memory (at draw done or a GPU "
+      "token), lets it go on and writes each copy as soon as the GPU has made it, instead of "
+      "stalling until then. The game can see a copy up to about a frame later."
+      "<br><br>Removes the stall that keeps Metroid Prime 3 and Super Mario Sunshine below full "
+      "speed in VR; these games turn it on in their VR game settings. Uncheck it if an effect "
+      "that reads such copies (visors, goop, screen captures) misbehaves in a game."
+      "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
+  static constexpr char TR_NONBLOCKING_PERF_QUERIES_DESCRIPTION[] = QT_TR_NOOP(
+      "When a game reads its pixel counters (perf queries) right after drawing what it measures, "
+      "answers a measurement the GPU has not finished with the same measurement of the previous "
+      "frame instead of waiting for the GPU. Vulkan only."
+      "<br><br>Removes the stalls that keep Super Mario Sunshine's goop levels below full speed "
+      "in VR; the game turns it on in its VR game settings. Uncheck it if a visibility effect "
+      "(glare, lens flares) flickers or lags in a game."
+      "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
 #ifndef BAIJI_STEAMVR
   static constexpr char TR_MIRROR_VIEW_DESCRIPTION[] = QT_TR_NOOP(
       "Selects what the desktop render window shows while OpenXR is active."
@@ -910,6 +996,13 @@ void VRPane::AddDescriptions()
       "rotates with your head but does not move when you lean."
       "<br><br>Disable this if it incorrectly affects non-sky geometry in a specific game."
       "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
+  static constexpr char TR_SKIP_BACKGROUND_FILL_DESCRIPTION[] = QT_TR_NOOP(
+      "Skips the opaque, untextured two-triangle quad some games draw over the whole frame, "
+      "depth-tested without writing depth, to colour the background the scene left empty."
+      "<br><br>On a TV it only shows where nothing else was drawn. In VR it lands in front of the "
+      "scene as an opaque panel, such as the white or cream square in Phantasy Star Online."
+      "<br><br>It can also skip a solid-colour shape a game means to show, so turn it on per game."
+      "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
   static constexpr char TR_LAYERED_PALETTE_CONVERSION_PATH_DESCRIPTION[] = QT_TR_NOOP(
       "Uses a layered palette conversion path for Metroid Prime's thermal visor EFB copy when "
       "running the Vulkan or D3D11 backend in OpenXR."
@@ -918,6 +1011,23 @@ void VRPane::AddDescriptions()
       "<br><br>This only changes palette conversion for Metroid Prime thermal-sized stereo EFB "
       "copies. It does not change normal game shaders, X-Ray handling, or non-Metroid games."
       "<br><br><dolphin_emphasis>If unsure, leave this checked.</dolphin_emphasis>");
+  static constexpr char TR_GAZE_RAM_COPIES_DESCRIPTION[] = QT_TR_NOOP(
+      "Some games find what is under their reticle by copying a small block of the screen to "
+      "memory and reading it back, such as the scan visors of Metroid Prime 2 and 3. In VR the "
+      "screen they copy is the left eye's view, wider than the game's and turned with your head, "
+      "so the block shows something else."
+      "<br><br>This reads the block where the left eye's image shows that point of the game's "
+      "screen. <b>Reticle on a Head-Locked HUD</b> assumes the reticle stays in front of your "
+      "head (Metroid Prime 2). <b>Reticle in the 3D Scene</b> follows the reticle where it is "
+      "drawn in the game's world, head turn included (Metroid Prime 3). Set it per game."
+      "<br><br><dolphin_emphasis>If unsure, select Off.</dolphin_emphasis>");
+  static constexpr char TR_PER_EYE_SCREEN_COPIES_DESCRIPTION[] = QT_TR_NOOP(
+      "Some effects copy a small block of the screen around a point of the 3D scene and draw it "
+      "back over it, distorted, such as the warp around Metroid Prime's charged shots. In VR each "
+      "eye sees that point elsewhere in its image, so the effect landed beside it."
+      "<br><br>This takes and draws each eye's block where that eye sees the point. Turn it on "
+      "per game."
+      "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
   static constexpr char TR_VR_GAMMA_DESCRIPTION[] = QT_TR_NOOP(
       "Adjusts gamma correction for VR eye output."
       "<br><br>1.0 = no correction (default). 2.2 = standard sRGB gamma. "
@@ -958,6 +1068,13 @@ void VRPane::AddDescriptions()
       "<br><br>Content the game actually draws — even pure black art, FMVs or letterbox "
       "bars drawn as geometry — is unaffected."
       "<br><br><dolphin_emphasis>If unsure, leave this checked.</dolphin_emphasis>");
+  static constexpr char TR_PASSTHROUGH_SKY_DESCRIPTION[] = QT_TR_NOOP(
+      "Shows your surroundings in place of the game's sky: the draws the skybox detection finds "
+      "(the ones <b>Detect Skybox</b> puts at infinity, around the camera and far away) become "
+      "camera windows, whether Detect Skybox is on or not."
+      "<br><br>Some games keep their sky off the camera; their profile then sets how far across "
+      "the ground (SkyboxMaxOffset)."
+      "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
   static constexpr char TR_PASSTHROUGH_SCENE_OPACITY_DESCRIPTION[] = QT_TR_NOOP(
       "Blends the entire rendered scene over the camera feed."
       "<br><br>1.00 shows the game fully opaque; lower values make everything on screen "
@@ -974,6 +1091,7 @@ void VRPane::AddDescriptions()
   m_use_vulkan_multiview->SetDescription(tr(TR_USE_VULKAN_MULTIVIEW_DESCRIPTION));
   m_reference_space_mode->SetDescription(tr(TR_REFERENCE_SPACE_MODE_DESCRIPTION));
   m_tracking_mode->SetDescription(tr(TR_TRACKING_MODE_DESCRIPTION));
+  m_d3d12_dred->SetDescription(tr(TR_D3D12_DRED_DESCRIPTION));
   m_units_per_meter->SetDescription(tr(TR_UNITS_PER_METER_DESCRIPTION));
   m_stereo_depth->SetDescription(tr(TR_STEREO_DEPTH_DESCRIPTION));
   m_stereo_convergence->SetDescription(tr(TR_STEREO_CONVERGENCE_DESCRIPTION));
@@ -986,7 +1104,10 @@ void VRPane::AddDescriptions()
   m_screen_size->SetDescription(tr(TR_SCREEN_SIZE_DESCRIPTION));
   m_head_locked_curvature->SetDescription(tr(TR_HEAD_LOCKED_CURVATURE_DESCRIPTION));
   m_dont_clear_screen->SetDescription(tr(TR_DONT_CLEAR_SCREEN_DESCRIPTION));
-  m_disable_cpu_cull->SetDescription(tr(TR_DISABLE_CPU_CULL_DESCRIPTION));
+  m_head_cpu_cull->SetDescription(tr(TR_HEAD_CPU_CULL_DESCRIPTION));
+  m_nonblocking_efb_access->SetDescription(tr(TR_NONBLOCKING_EFB_ACCESS_DESCRIPTION));
+  m_async_efb_copies->SetDescription(tr(TR_ASYNC_EFB_COPIES_DESCRIPTION));
+  m_nonblocking_perf_queries->SetDescription(tr(TR_NONBLOCKING_PERF_QUERIES_DESCRIPTION));
 #ifndef BAIJI_STEAMVR
   m_mirror_view->SetDescription(tr(TR_MIRROR_VIEW_DESCRIPTION));
 #endif
@@ -996,6 +1117,9 @@ void VRPane::AddDescriptions()
   m_remove_bars->SetDescription(tr(TR_REMOVE_BARS_DESCRIPTION));
   m_ortho_scissor_fix->SetDescription(tr(TR_ORTHO_SCISSOR_FIX_DESCRIPTION));
   m_detect_skybox->SetDescription(tr(TR_DETECT_SKYBOX_DESCRIPTION));
+  m_skip_background_fill->SetDescription(tr(TR_SKIP_BACKGROUND_FILL_DESCRIPTION));
+  m_gaze_ram_copies->SetDescription(tr(TR_GAZE_RAM_COPIES_DESCRIPTION));
+  m_per_eye_screen_copies->SetDescription(tr(TR_PER_EYE_SCREEN_COPIES_DESCRIPTION));
   m_layered_palette_conversion_path->SetDescription(
       tr(TR_LAYERED_PALETTE_CONVERSION_PATH_DESCRIPTION));
   m_vr_gamma->SetDescription(tr(TR_VR_GAMMA_DESCRIPTION));
@@ -1003,12 +1127,76 @@ void VRPane::AddDescriptions()
   m_load_custom_shaders->SetDescription(tr(TR_LOAD_CUSTOM_SHADERS_DESCRIPTION));
   m_passthrough->SetDescription(tr(TR_PASSTHROUGH_DESCRIPTION));
   m_passthrough_remove_black_bg->SetDescription(tr(TR_PASSTHROUGH_REMOVE_BLACK_BG_DESCRIPTION));
+  m_passthrough_sky->SetDescription(tr(TR_PASSTHROUGH_SKY_DESCRIPTION));
   m_passthrough_remove_black_clears->SetDescription(
       tr(TR_PASSTHROUGH_REMOVE_BLACK_CLEARS_DESCRIPTION));
   m_passthrough_scene_opacity->SetDescription(tr(TR_PASSTHROUGH_SCENE_OPACITY_DESCRIPTION));
   m_passthrough_coverage_mode->SetDescription(
       tr(TR_PASSTHROUGH_COVERAGE_MODE_DESCRIPTION));
 }
+
+#ifdef ENABLE_VR
+QGroupBox* VRPane::CreateAgentServerGroup()
+{
+  auto* group = new QGroupBox(tr("Agent Server (MCP)"));
+  auto* layout = new QGridLayout;
+  group->setLayout(layout);
+
+  auto* description = new QLabel(
+      tr("Lets an AI agent (Claude Code or another MCP client) see the game, try VR overrides and "
+         "search for codes with you. Listens on 127.0.0.1 only. On Quest, forward the port with "
+         "adb forward tcp:PORT tcp:PORT."));
+  description->setWordWrap(true);
+  layout->addWidget(description, 0, 0, 1, 3);
+
+  layout->addWidget(new ConfigBool(tr("Enable Agent Server"), Config::GFX_VR_AGENT_SERVER), 1, 0, 1,
+                    3);
+  layout->addWidget(new QLabel(tr("Port:")), 2, 0);
+  layout->addWidget(new ConfigInteger(Config::GFX_VR_AGENT_SERVER_PORT_MIN,
+                                      Config::GFX_VR_AGENT_SERVER_PORT_MAX,
+                                      Config::GFX_VR_AGENT_SERVER_PORT),
+                    2, 1, 1, 2);
+  layout->addWidget(new QLabel(tr("Token (optional):")), 3, 0);
+  auto* token = new ConfigText(Config::GFX_VR_AGENT_SERVER_TOKEN);
+  token->setPlaceholderText(tr("Bearer token the client must send"));
+  layout->addWidget(token, 3, 1, 1, 2);
+
+  m_agent_server_status = new QLabel;
+  layout->addWidget(new QLabel(tr("Status:")), 4, 0);
+  layout->addWidget(m_agent_server_status, 4, 1, 1, 2);
+
+  m_agent_server_command = new QLineEdit;
+  m_agent_server_command->setReadOnly(true);
+  auto* copy = new QPushButton(tr("Copy"));
+  connect(copy, &QPushButton::clicked, this,
+          [this] { QGuiApplication::clipboard()->setText(m_agent_server_command->text()); });
+  layout->addWidget(new QLabel(tr("Claude Code:")), 5, 0);
+  layout->addWidget(m_agent_server_command, 5, 1);
+  layout->addWidget(copy, 5, 2);
+
+  // The server restarts from a host job after the setting changes: refresh a moment later.
+  connect(&Settings::Instance(), &Settings::ConfigChanged, this,
+          [this] { QTimer::singleShot(500, this, &VRPane::UpdateAgentServerStatus); });
+  UpdateAgentServerStatus();
+  return group;
+}
+
+void VRPane::UpdateAgentServerStatus()
+{
+  const int port = Config::Get(Config::GFX_VR_AGENT_SERVER_PORT);
+  const std::string token = Config::Get(Config::GFX_VR_AGENT_SERVER_TOKEN);
+  QString command =
+      QStringLiteral("claude mcp add --transport http dolphinxr http://127.0.0.1:%1/mcp").arg(port);
+  if (!token.empty())
+  {
+    command +=
+        QStringLiteral(" --header \"Authorization: Bearer %1\"").arg(QString::fromStdString(token));
+  }
+  m_agent_server_command->setText(command);
+  m_agent_server_status->setText(
+      QString::fromStdString(AgentServer::Server::GetInstance().GetStatusText()));
+}
+#endif
 
 void VRPane::OnEmulationStateChanged(Core::State state)
 {
@@ -1017,6 +1205,7 @@ void VRPane::OnEmulationStateChanged(Core::State state)
   m_requested_refresh_rate->setEnabled(!running);
   m_reference_space_mode->setEnabled(!running);
   m_use_vulkan_multiview->setEnabled(!running);
+  m_d3d12_dred->setEnabled(!running);
 }
 
 void VRPane::ResetGeneralSettings()
@@ -1035,6 +1224,7 @@ void VRPane::ResetGeneralSettings()
                            Config::GFX_VR_REFERENCE_SPACE_MODE.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_TRACKING_MODE,
                            Config::GFX_VR_TRACKING_MODE.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_D3D12_DRED, Config::GFX_VR_D3D12_DRED.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_UNITS_PER_METER,
                            Config::GFX_VR_UNITS_PER_METER.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_STEREO_DEPTH, Config::GFX_STEREO_DEPTH.GetDefaultValue());
@@ -1087,14 +1277,24 @@ void VRPane::ResetGeneralSettings()
                            Config::GFX_VR_METROID_THERMAL_VISOR_FIX.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_METROID_D3D_THERMAL_PALETTE_FIX,
                            Config::GFX_VR_METROID_D3D_THERMAL_PALETTE_FIX.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_GAZE_RAM_COPIES,
+                           Config::GFX_VR_GAZE_RAM_COPIES.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_PER_EYE_SCREEN_COPIES,
+                           Config::GFX_VR_PER_EYE_SCREEN_COPIES.GetDefaultValue());
 
   // Advanced tab
   Config::SetBaseOrCurrent(Config::GFX_VR_USE_VULKAN_MULTIVIEW,
                            Config::GFX_VR_USE_VULKAN_MULTIVIEW.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_DONT_CLEAR_SCREEN,
                            Config::GFX_VR_DONT_CLEAR_SCREEN.GetDefaultValue());
-  Config::SetBaseOrCurrent(Config::GFX_VR_DISABLE_CPU_CULL,
-                           Config::GFX_VR_DISABLE_CPU_CULL.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_HEAD_CPU_CULL,
+                           Config::GFX_VR_HEAD_CPU_CULL.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_NONBLOCKING_EFB_ACCESS,
+                           Config::GFX_VR_NONBLOCKING_EFB_ACCESS.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_ASYNC_EFB_COPIES,
+                           Config::GFX_VR_ASYNC_EFB_COPIES.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_NONBLOCKING_PERF_QUERIES,
+                           Config::GFX_VR_NONBLOCKING_PERF_QUERIES.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_REMOVE_BARS,
                            Config::GFX_VR_REMOVE_BARS.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_FRAME_SIZE_FROM_XFB,
@@ -1107,8 +1307,16 @@ void VRPane::ResetGeneralSettings()
                            Config::GFX_VR_ORTHO_SCISSOR_FIX.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_DETECT_SKYBOX,
                            Config::GFX_VR_DETECT_SKYBOX.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_SKIP_BACKGROUND_FILL,
+                           Config::GFX_VR_SKIP_BACKGROUND_FILL.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_EAGER_HEARTBEAT,
                            Config::GFX_VR_EAGER_HEARTBEAT.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_FRAME_INTERPOLATION,
+                           Config::GFX_VR_FRAME_INTERPOLATION.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_FRAME_INTERPOLATION_CAMERA_ESTIMATE,
+                           Config::GFX_VR_FRAME_INTERPOLATION_CAMERA_ESTIMATE.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_FRAME_INTERPOLATION_VERTEX_BLENDS,
+                           Config::GFX_VR_FRAME_INTERPOLATION_VERTEX_BLENDS.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_LOAD_CUSTOM_SHADERS,
                            Config::GFX_VR_LOAD_CUSTOM_SHADERS.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_PASSTHROUGH,
@@ -1117,6 +1325,8 @@ void VRPane::ResetGeneralSettings()
                            Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_BG.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_CLEARS,
                            Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_CLEARS.GetDefaultValue());
+  Config::SetBaseOrCurrent(Config::GFX_VR_PASSTHROUGH_SKY,
+                           Config::GFX_VR_PASSTHROUGH_SKY.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_PASSTHROUGH_SCENE_OPACITY,
                            Config::GFX_VR_PASSTHROUGH_SCENE_OPACITY.GetDefaultValue());
   Config::SetBaseOrCurrent(Config::GFX_VR_PASSTHROUGH_COVERAGE_MODE,

@@ -303,9 +303,6 @@ object NativeLibrary {
     @JvmStatic
     external fun ResetDolphinSettings()
 
-    @JvmStatic
-    external fun UpdateGCAdapterScanThread()
-
     /**
      * Initializes the native parts of the app.
      *
@@ -348,6 +345,12 @@ object NativeLibrary {
     @JvmStatic
     external fun RunSystemMenu()
 
+    /**
+     * Begins emulation for a netplay session, using the BootSessionData provided by the host.
+     */
+    @JvmStatic
+    external fun RunNetPlay(paths: Array<String>, riivolution: Boolean, bootSessionDataPointer: Long)
+
     @JvmStatic
     external fun ChangeDisc(path: String)
 
@@ -367,10 +370,34 @@ object NativeLibrary {
     external fun PauseEmulation(overrideAchievementRestrictions: Boolean)
 
     @JvmStatic
+    external fun ResetEmulation()
+
+    @JvmStatic
     external fun StopEmulation()
 
     @JvmStatic
     external fun RequestOpenXRRecenter()
+
+    /**
+     * Debug hook for the in-game VR menu: action 0 = close, 1 = open, 2 = toggle (other values
+     * leave it); u/v in [0, 1] point at the panel, optionally clicking.
+     */
+    @JvmStatic
+    external fun DebugVRMenu(action: Int, u: Float, v: Float, click: Boolean)
+
+    /**
+     * Shows the system keyboard (the Quest keyboard overlay) to edit a text field of the in-game
+     * VR menu, starting from [text]. Called from native code; each edit goes back through
+     * [SetVRMenuText], with done = true when the keyboard's Enter key finished it.
+     */
+    @JvmStatic
+    @Keep
+    fun showVRMenuKeyboard(text: String) {
+        emulationActivityRef.get()?.showVRMenuKeyboard(text)
+    }
+
+    @JvmStatic
+    external fun SetVRMenuText(text: String, done: Boolean)
     external fun StartOpenXRControllerMapper(activity: Activity, controllerPort: Int, targetType: Int): Boolean
     external fun GetOpenXRControllerMapperState(): Int
     external fun GetOpenXRControllerMapperFailure(): String
@@ -402,6 +429,36 @@ object NativeLibrary {
      */
     @JvmStatic
     external fun IsUninitialized(): Boolean
+
+    /**
+     * The game's VR game patches as a JSON array (see QuestVrPatches). A revision below 0 is
+     * unknown.
+     */
+    @JvmStatic
+    external fun GetVRPatches(gameId: String, revision: Int): String
+
+    /**
+     * Enables or disables a VR game patch for the game (saved; applied at once in a running game).
+     */
+    @JvmStatic
+    external fun SetVRPatchEnabled(gameId: String, patchId: String, enabled: Boolean): Boolean
+
+    /**
+     * Sets a VR game patch setting for the game (saved; applied at once in a running game).
+     */
+    @JvmStatic
+    external fun SetVRPatchSetting(
+        gameId: String,
+        patchId: String,
+        name: String,
+        value: Double
+    ): Boolean
+
+    /**
+     * Restarts the running game's VR game patches from their files.
+     */
+    @JvmStatic
+    external fun ReloadVRPatches()
 
     /**
      * Re-initializes software JitBlock profiling data.
@@ -494,7 +551,6 @@ object NativeLibrary {
     fun displayAlertMsg(
         caption: String, text: String, yesNo: Boolean, isWarning: Boolean, nonBlocking: Boolean
     ): Boolean {
-        Log.error("[NativeLibrary] Alert: $text")
         val emulationActivity = emulationActivityRef.get()
         var result = false
 

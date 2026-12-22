@@ -238,7 +238,9 @@ DepthState GetNoDepthTestingDepthState();
 DepthState GetAlwaysWriteDepthState();
 BlendingState GetInvalidBlendingState();
 BlendingState GetNoBlendingBlendState();
-BlendingState GetVRCoverageBlendState();
+// VR passthrough: the coverage attachment's blending for a draw whose colour blends as `color`.
+// glow: the draw is an additive glow of a game's PassthroughGlows (VRCoverageGlow).
+BlendingState GetVRCoverageBlendState(const BlendingState& color, bool glow = false);
 BlendingState GetNoColorWriteBlendState();
 SamplerState GetInvalidSamplerState();
 SamplerState GetPointSamplerState();

@@ -8,7 +8,7 @@
 
 #if defined _MSC_FULL_VER && _MSC_FULL_VER < 193632532
 #pragma message("Current _MSC_FULL_VER: " STRINGIFY(_MSC_FULL_VER))
-#error Please update your build environment to the latest Visual Studio 2022!
+#error Please update your build environment to Visual Studio 2022 17.6 or newer (DolphinXR still supports VS 2022; upstream Dolphin requires VS 2026)!
 #endif
 
 #include <sdkddkver.h>
@@ -94,7 +94,7 @@
 #include <vector>
 
 #ifdef _WIN32
-#include <Windows.h>
+#include <windows.h>
 #endif
 
 #include "Common/Common.h"

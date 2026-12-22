@@ -20,6 +20,13 @@
 class AbstractTexture;
 struct SurfaceInfo;
 enum class DolphinKey;
+#ifdef ENABLE_VR
+namespace VR
+{
+class VRMenu;
+struct XREyeView;
+}  // namespace VR
+#endif
 
 namespace VideoCommon
 {
@@ -43,6 +50,9 @@ public:
   void SetNextSwapEstimatedTime(u64 ticks, TimePoint host_time);
 
   void Present(PresentInfo* present_info = nullptr);
+  // Re-presents the last frame while emulation is paused (see FifoManager::RunPausedPresent),
+  // taking a requested screenshot from it since no new frame will come.
+  void PresentWhilePaused();
   void ClearLastXfbId() { m_last_xfb_id = std::numeric_limits<u64>::max(); }
 
   bool Initialize();
@@ -67,8 +77,19 @@ public:
 
   void UpdateDrawRectangle();
 
+  // Get the amount of pixels the given rect should be cropped on all sides from custom cropping.
+  MathUtil::Rectangle<int> GetCustomCrop(const MathUtil::Rectangle<int>& rect) const;
+
+  // Crop the given rectangle by the custom cropping.
+  MathUtil::Rectangle<int> AdjustForCustomCrop(const MathUtil::Rectangle<int>& rect) const;
+
+  // Modify an aspect ratio by the aspect ratio change that custom cropping will apply.
+  float AdjustAspectRatioForCustomCrop(float input_aspect_ratio) const;
+
   // Returns the target aspect ratio the XFB output should be drawn with.
-  float CalculateDrawAspectRatio(bool allow_stretch = true) const;
+  // apply_stereo_layout = false leaves out the side-by-side / top-and-bottom window layout
+  // (full per-eye resolution), giving the aspect of one eye's picture.
+  float CalculateDrawAspectRatio(bool allow_stretch = true, bool apply_stereo_layout = true) const;
 
   // Crops the target rectangle to the framebuffer dimensions, reducing the size of the source
   // rectangle if it is greater. Works even if the source and target rectangles don't have a
@@ -101,6 +122,25 @@ public:
   void SetMousePress(u32 button_mask);
 
   int FrameCount() const { return m_frame_count; }
+
+#ifdef ENABLE_VR
+  // Video thread: the XFB being presented (two layers in StereoMode::OpenXR) and its source
+  // rectangle, for the agent server's screenshot readback.
+  const AbstractTexture* GetCurrentXFBTexture() const
+  {
+    return m_xfb_entry ? m_xfb_entry->texture.get() : nullptr;
+  }
+  const MathUtil::Rectangle<int>& GetCurrentXFBRect() const { return m_xfb_rect; }
+  // VR frame interpolation: blits a replay's two-layer XFB into the eye images and publishes it
+  // with the views it was drawn from. Returns whether the frame was published.
+  bool SubmitOpenXRReplayFrame(const AbstractTexture* source_texture,
+                               const MathUtil::Rectangle<int>& source_rc,
+                               const std::array<VR::XREyeView, 2>& views);
+  // Frame interpolation on a monitor: shows a replay's XFB in the window, as Present() shows the
+  // game's (crop, aspect, post-processing, on-screen messages). Utility drawing must be on.
+  bool PresentFrameInterpolationReplay(const AbstractTexture* source_texture,
+                                       const MathUtil::Rectangle<int>& source_rc);
+#endif
 
   void DoState(PointerWrap& p);
 
@@ -137,13 +177,15 @@ private:
   // Per-game-frame VR upkeep after a present: refresh eye poses for the next game frame
   // (and, on the legacy path, pre-begin the next XR frame). Also clears the EFB.
   void PrepareNextOpenXRFrame();
+  // Sets m_openxr_eyes_rendered when both eye images were rendered and released.
   void BlitCurrentSourceToOpenXREyes(const AbstractTexture* source_texture,
                                      const MathUtil::Rectangle<int>& source_rc);
-  // Flat mono panel path: blit the mono XFB into the flat swapchain image and set the quad aspect.
+  // Flat panel path: blit the XFB into the panel image(s), one per eye when Dolphin's
+  // stereoscopy rendered two layers, set the quad aspect and m_openxr_flat_stereo.
   void BlitCurrentSourceToOpenXRFlat(const AbstractTexture* source_texture,
                                      const MathUtil::Rectangle<int>& source_rc);
-  // True when an OpenXR session is running but the game is shown as a flat mono panel
-  // (StereoMode::Off + vr_flat_screen) rather than per-eye stereo.
+  // True when an OpenXR session is running but the game is shown on a flat panel
+  // (vr_flat_screen, any stereo mode but StereoMode::OpenXR) rather than per-eye OpenXR stereo.
   bool IsOpenXRFlat() const;
   // True when an OpenXR session is running and the game is rendered with classic SBS stereoscopy
   // then submitted as a stereoscopic virtual screen.
@@ -222,6 +264,30 @@ private:
   // Legacy synchronous flow: true when the next XR frame was already pre-begun after
   // the previous present.
   bool m_openxr_frame_prepared = false;
+  // This present rendered the eye images (BlitCurrentSourceToOpenXREyes). Without them there
+  // is nothing new to publish: no XFB, or a mono one such as the XFB a savestate rebuilds from
+  // RAM while paused (a mono XFB the game keeps presenting goes to the flat panel instead, see
+  // m_openxr_mono_frames). The eye swapchains of D3D12's layered path never hold a released
+  // image, so publishing them would get XR_ERROR_LAYER_INVALID at every paused present.
+  bool m_openxr_eyes_rendered = false;
+  // The flat panel images last rendered were a stereo pair (one per eye swapchain), so the
+  // panel is submitted as a left and a right quad. Kept while a present renders no panel image.
+  bool m_openxr_flat_stereo = false;
+  // New frames in a row (VI duplicates not counted) whose XFB has one layer, and how many of them
+  // make a VR stereo session show the mono frame on the flat panel
+  // (SubmitOpenXRFrameFromCurrentSource): two in play, ten after a savestate load. A load presents
+  // a few mono XFBs rebuilt from RAM: the one it re-displays, then the game's other XFB buffers
+  // until it has copied a frame into each again (Rogue Leader: two more).
+  static constexpr u32 OPENXR_MONO_PANEL_FRAMES = 2;
+  static constexpr u32 OPENXR_MONO_PANEL_FRAMES_AFTER_LOAD = 10;
+  u32 m_openxr_mono_frames = 0;
+  u32 m_openxr_mono_frames_needed = OPENXR_MONO_PANEL_FRAMES;
+  // While the panel shows them, the frames are drawn as the console draws them
+  // (VR::SetVRNativeFrames), so the first two-layer frames after the panel were drawn that way
+  // too, the second in part when the XFB is presented after the next frame began: the panel shows
+  // this many of them before the session goes back to stereo.
+  static constexpr u32 OPENXR_PANEL_EXIT_FRAMES = 2;
+  u32 m_openxr_panel_exit_frames = 0;
   double m_last_openxr_wait_frame_ms = 0.0;
   double m_last_openxr_locate_views_ms = 0.0;
   // Rolling 5s window measuring how long the presenting (video/emu) thread spends
@@ -230,6 +296,16 @@ private:
   u32 m_openxr_timing_frames = 0;
   double m_openxr_timing_wait_ms = 0.0;
   double m_openxr_timing_locate_ms = 0.0;
+  // In-game VR settings menu, created with the first VR present.
+  std::unique_ptr<VR::VRMenu> m_vr_menu;
+  // Live eye resolution changes (GFX_VR_RESOLUTION_SCALE): applied once the value has been
+  // stable for a moment, since the desktop slider writes every step while it is dragged.
+  void UpdateEyeResolutionScale();
+  float m_pending_eye_resolution_scale = 0.0f;
+  u64 m_pending_eye_resolution_since_us = 0;
+  // Live switch between VR stereo and the flat screen: rebuilds the eye swapchains for the new
+  // mode (see OpenXRManager::UpdateSwapchainMode).
+  void UpdateOpenXRSwapchainMode();
 #endif
 };
 

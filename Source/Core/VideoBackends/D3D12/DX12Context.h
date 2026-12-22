@@ -5,6 +5,8 @@
 
 #include <array>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "Common/CommonTypes.h"
@@ -54,8 +56,8 @@ public:
   // Returns a list of AA modes.
   static std::vector<u32> GetAAModes(u32 adapter_index);
 
-  // Creates new device and context.
-  static bool Create(u32 adapter_index, bool enable_debug_layer);
+  // Creates new device and context. `enable_dred` records DRED for DescribeDeviceRemoval.
+  static bool Create(u32 adapter_index, bool enable_debug_layer, bool enable_dred);
 
   // Destroys active context.
   static void Destroy();
@@ -116,8 +118,23 @@ public:
   // Executes the current command list.
   void ExecuteCommandList(bool wait_for_completion);
 
+  // AbstractGfx::RemoveDeviceForTesting.
+  bool RemoveDeviceForTesting();
+
+  // Whether the device is lost (a driver reset); the first time, VideoCommon::ReportGPUDeviceLost
+  // with the removal reason and `operation`.
+  bool CheckDeviceLost(std::string_view operation);
+
+  // After a device removal: what DRED recorded (the operations in flight, a page fault).
+  std::string DescribeDeviceRemoval() const;
+
   // Waits for a specific fence.
   void WaitForFence(u64 fence);
+
+  // Non-blocking form of WaitForFence(): returns whether the GPU has passed `fence`, releasing the
+  // resources of every command list that completed, exactly as a wait would. Never submits or
+  // waits, so the fence must belong to an already executed command list to ever become true.
+  bool PollFence(u64 fence);
 
   // Defers destruction of a D3D resource (associates it with the current list).
   void DeferResourceDestruction(ID3D12Resource* resource);
@@ -173,7 +190,7 @@ private:
   DXContext();
 
   bool CreateDXGIFactory(bool enable_debug_layer);
-  bool CreateDevice(u32 adapter_index, bool enable_debug_layer);
+  bool CreateDevice(u32 adapter_index, bool enable_debug_layer, bool enable_dred);
   bool CreateCommandQueue();
   bool CreateFence();
   bool CreateDescriptorHeaps();
@@ -185,11 +202,15 @@ private:
   bool CreateCommandLists();
   void MoveToNextCommandList();
   void DestroyPendingResources(CommandListResources& cmdlist);
+  // Destroys the pending resources of the command lists m_completed_fence_value covers, oldest
+  // first. Shared by WaitForFence() and PollFence().
+  void ReleaseCompletedCommandLists();
 
   ComPtr<IDXGIFactory> m_dxgi_factory;
   ComPtr<ID3D12Debug> m_debug_interface;
   ComPtr<ID3D12Device> m_device;
   ComPtr<ID3D12CommandQueue> m_command_queue;
+  bool m_dred_enabled = false;
 
   ComPtr<ID3D12Fence> m_fence = nullptr;
   HANDLE m_fence_event = {};

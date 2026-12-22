@@ -9,10 +9,14 @@
 #include <queue>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include "Common/Assert.h"
 #include "Common/DynamicLibrary.h"
+#include "Common/HRWrap.h"
 #include "Common/Logging/Log.h"
 #include "Common/StringUtil.h"
+#include "Common/Timer.h"
 
 #include "Core/Config/GraphicsSettings.h"
 
@@ -20,6 +24,9 @@
 #include "VideoBackends/D3D12/D3D12StreamBuffer.h"
 #include "VideoBackends/D3D12/DescriptorHeapManager.h"
 #include "VideoCommon/FramebufferManager.h"
+#include "VideoCommon/GPUDeviceLost.h"
+#include "VideoCommon/GPUWaitStats.h"
+#include "VideoCommon/OnScreenDisplay.h"
 #include "VideoCommon/VideoConfig.h"
 
 namespace DX12
@@ -32,10 +39,59 @@ static PFN_D3D12_CREATE_DEVICE s_d3d12_create_device;
 static PFN_D3D12_GET_DEBUG_INTERFACE s_d3d12_get_debug_interface;
 static PFN_D3D12_SERIALIZE_ROOT_SIGNATURE s_d3d12_serialize_root_signature;
 
+// A DRED breadcrumb operation's name.
+static std::string_view BreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op)
+{
+  static constexpr std::array<std::string_view, 27> NAMES = {"SetMarker",
+                                                             "BeginEvent",
+                                                             "EndEvent",
+                                                             "DrawInstanced",
+                                                             "DrawIndexedInstanced",
+                                                             "ExecuteIndirect",
+                                                             "Dispatch",
+                                                             "CopyBufferRegion",
+                                                             "CopyTextureRegion",
+                                                             "CopyResource",
+                                                             "CopyTiles",
+                                                             "ResolveSubresource",
+                                                             "ClearRenderTargetView",
+                                                             "ClearUnorderedAccessView",
+                                                             "ClearDepthStencilView",
+                                                             "ResourceBarrier",
+                                                             "ExecuteBundle",
+                                                             "Present",
+                                                             "ResolveQueryData",
+                                                             "BeginSubmission",
+                                                             "EndSubmission",
+                                                             "DecodeFrame",
+                                                             "ProcessFrames",
+                                                             "AtomicCopyBufferUINT",
+                                                             "AtomicCopyBufferUINT64",
+                                                             "ResolveSubresourceRegion",
+                                                             "WriteBufferImmediate"};
+  const auto index = static_cast<size_t>(op);
+  return index < NAMES.size() ? NAMES[index] : "other";
+}
+
 DXContext::DXContext() = default;
 
 DXContext::~DXContext()
 {
+  // The backend's shutdown destroys the EFB, the texture cache and the rest after its last
+  // submitted command list, so their deferred destruction keeps a reference in the command lists
+  // until a fence nothing signals any more. Wait for the GPU and release them: otherwise every
+  // stopped game keeps all its GPU memory (several GB at a high internal resolution in VR), and
+  // the device with it, for as long as Dolphin runs.
+  if (m_command_queue && m_fence && m_fence_event &&
+      SUCCEEDED(m_command_queue->Signal(m_fence.Get(), m_current_fence_value)) &&
+      m_fence->GetCompletedValue() < m_current_fence_value &&
+      SUCCEEDED(m_fence->SetEventOnCompletion(m_current_fence_value, m_fence_event)))
+  {
+    WaitForSingleObject(m_fence_event, INFINITE);
+  }
+  for (CommandListResources& res : m_command_lists)
+    DestroyPendingResources(res);
+
   if (m_fence_event)
     CloseHandle(m_fence_event);
 }
@@ -100,7 +156,7 @@ bool DXContext::SupportsTextureFormat(DXGI_FORMAT format)
          (support.Support1 & required) == required;
 }
 
-bool DXContext::Create(u32 adapter_index, bool enable_debug_layer)
+bool DXContext::Create(u32 adapter_index, bool enable_debug_layer, bool enable_dred)
 {
   ASSERT(!g_dx_context);
   if (!s_d3d12_library.Open("d3d12.dll") ||
@@ -121,7 +177,7 @@ bool DXContext::Create(u32 adapter_index, bool enable_debug_layer)
 
   g_dx_context.reset(new DXContext());
   if (!g_dx_context->CreateDXGIFactory(enable_debug_layer) ||
-      !g_dx_context->CreateDevice(adapter_index, enable_debug_layer) ||
+      !g_dx_context->CreateDevice(adapter_index, enable_debug_layer, enable_dred) ||
       !g_dx_context->CreateCommandQueue() || !g_dx_context->CreateFence())
   {
     Destroy();
@@ -170,7 +226,7 @@ bool DXContext::CreateDXGIFactory(bool enable_debug_layer)
   return m_dxgi_factory != nullptr;
 }
 
-bool DXContext::CreateDevice(u32 adapter_index, bool enable_debug_layer)
+bool DXContext::CreateDevice(u32 adapter_index, bool enable_debug_layer, bool enable_dred)
 {
   ComPtr<IDXGIAdapter> adapter;
   HRESULT hr = m_dxgi_factory->EnumAdapters(adapter_index, &adapter);
@@ -192,6 +248,32 @@ bool DXContext::CreateDevice(u32 adapter_index, bool enable_debug_layer)
     {
       ERROR_LOG_FMT(VIDEO, "Debug layer requested but not available: {}", DX12HRWrap(hr));
       enable_debug_layer = false;
+    }
+  }
+
+  // Device Removed Extended Data: when the GPU faults, which operations of the command lists
+  // in flight had run, and the allocations near a page fault (DescribeDeviceRemoval). The cost
+  // is a write after each operation that the next one waits for; it must be set before the
+  // device is created. The settings are process-wide: off hands an earlier game's forced-on back
+  // to the system default.
+  ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred_settings;
+  if (SUCCEEDED(s_d3d12_get_debug_interface(IID_PPV_ARGS(&dred_settings))))
+  {
+    const D3D12_DRED_ENABLEMENT enablement =
+        enable_dred ? D3D12_DRED_ENABLEMENT_FORCED_ON : D3D12_DRED_ENABLEMENT_SYSTEM_CONTROLLED;
+    dred_settings->SetAutoBreadcrumbsEnablement(enablement);
+    dred_settings->SetPageFaultEnablement(enablement);
+    m_dred_enabled = enable_dred;
+    // The draws no longer overlap on the GPU. In VR stereo (geometry shader) that is most of the
+    // GPU's time in games with many small draws: Sonic Adventure DX at 1x, 5 ms a frame instead
+    // of 0.6, at every resolution. A setting left on after a crash hunt looks like a slow game.
+    if (enable_dred)
+    {
+      WARN_LOG_FMT(VIDEO, "D3D12 GPU Fault Report (DRED) is on: every GPU operation waits for "
+                          "the one before. Games with many draws run much slower in VR.");
+      OSD::AddMessage("D3D12 GPU Fault Report (DRED) is on: the GPU runs much slower, in VR "
+                      "above all. Turn it off in Settings > VR > Tools > Debug.",
+                      OSD::Duration::VERY_LONG);
     }
   }
 
@@ -502,9 +584,14 @@ void DXContext::MoveToNextCommandList()
   m_current_command_list = (m_current_command_list + 1) % m_num_command_lists;
   m_current_fence_value++;
 
-  // We may have to wait if this command list hasn't finished on the GPU.
+  // We may have to wait if this command list hasn't finished on the GPU. That wait is the ring
+  // wrapping into unfinished work, whatever submitted it, so it is reported as frame recycling
+  // rather than charged to the caller's reason (e.g. the EFB peek whose submit rotated the ring).
   CommandListResources& res = m_command_lists[m_current_command_list];
-  WaitForFence(res.ready_fence_value);
+  {
+    VideoCommon::GPUWaitStats::ScopedReason reason(VideoCommon::GPUWaitStats::Reason::FrameRecycle);
+    WaitForFence(res.ready_fence_value);
+  }
 
   // Begin command list.
   res.command_allocator->Reset();
@@ -521,9 +608,17 @@ void DXContext::ExecuteCommandList(bool wait_for_completion)
 {
   CommandListResources& res = m_command_lists[m_current_command_list];
 
+  // A lost device takes no more work; the lists keep turning (their fences read as done).
+  if (CheckDeviceLost("ExecuteCommandList")) [[unlikely]]
+  {
+    MoveToNextCommandList();
+    return;
+  }
+
   // Close and queue command list.
   HRESULT hr = res.command_list->Close();
-  ASSERT_MSG(VIDEO, SUCCEEDED(hr), "Failed to close command list: {}", DX12HRWrap(hr));
+  ASSERT_MSG(VIDEO, SUCCEEDED(hr) || CheckDeviceLost("Close"), "Failed to close command list: {}",
+             DX12HRWrap(hr));
   const std::array<ID3D12CommandList*, 1> execute_lists{res.command_list.Get()};
   m_command_queue->ExecuteCommandLists(static_cast<UINT>(execute_lists.size()),
                                        execute_lists.data());
@@ -531,11 +626,96 @@ void DXContext::ExecuteCommandList(bool wait_for_completion)
   // Update fence when GPU has completed.
   hr = m_command_queue->Signal(m_fence.Get(), m_current_fence_value);
 
-  ASSERT_MSG(VIDEO, SUCCEEDED(hr), "Failed to signal fence: {}", DX12HRWrap(hr));
+  ASSERT_MSG(VIDEO, SUCCEEDED(hr) || CheckDeviceLost("Signal"), "Failed to signal fence: {}",
+             DX12HRWrap(hr));
 
   MoveToNextCommandList();
   if (wait_for_completion)
     WaitForFence(res.ready_fence_value);
+}
+
+bool DXContext::CheckDeviceLost(std::string_view operation)
+{
+  if (VideoCommon::IsGPUDeviceLost())
+    return true;
+  const HRESULT reason = m_device->GetDeviceRemovedReason();
+  if (reason == S_OK)
+    return false;
+  VideoCommon::ReportGPUDeviceLost("D3D12",
+                                   fmt::format("{} after {}", Common::HRWrap(reason), operation),
+                                   DescribeDeviceRemoval());
+  return true;
+}
+
+std::string DXContext::DescribeDeviceRemoval() const
+{
+  if (!m_dred_enabled)
+  {
+    return "No DRED data: turn on Settings > VR > Tools > Debug > D3D12 GPU Fault Report (DRED) "
+           "to record what the GPU was doing.\n";
+  }
+
+  ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+  if (FAILED(m_device.As(&dred)))
+    return "No DRED data.\n";
+
+  std::string text;
+  D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
+  if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs)))
+  {
+    text += "Command lists the GPU had not finished (DRED breadcrumbs, [the next operation]):\n";
+    bool any = false;
+    for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node;
+         node = node->pNext)
+    {
+      const u32 done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
+      if (done >= node->BreadcrumbCount || !node->pCommandHistory)
+        continue;
+      any = true;
+      text += fmt::format("  {} of {} operations done:", done, node->BreadcrumbCount);
+      const u32 first = done > 8 ? done - 8 : 0;
+      const u32 last = std::min(node->BreadcrumbCount, done + 4);
+      for (u32 i = first; i < last; ++i)
+      {
+        const std::string_view name = BreadcrumbOpName(node->pCommandHistory[i]);
+        text += i == done ? fmt::format(" [{}]", name) : fmt::format(" {}", name);
+      }
+      text += "\n";
+    }
+    if (!any)
+      text += "  none\n";
+  }
+  D3D12_DRED_PAGE_FAULT_OUTPUT fault = {};
+  if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)) && fault.PageFaultVA != 0)
+  {
+    text += fmt::format("Page fault at GPU address {:#x}.\n", fault.PageFaultVA);
+    const auto list = [&text](const char* title, const D3D12_DRED_ALLOCATION_NODE* node) {
+      text += title;
+      for (int count = 0; node && count < 16; node = node->pNext, ++count)
+      {
+        text += fmt::format("  {} (type {})\n",
+                            node->ObjectNameW ? WStringToUTF8(node->ObjectNameW) :
+                                                (node->ObjectNameA ? node->ObjectNameA : "unnamed"),
+                            static_cast<int>(node->AllocationType));
+      }
+    };
+    list("Allocations at that address:\n", fault.pHeadExistingAllocationNode);
+    list("Allocations freed there recently:\n", fault.pHeadRecentFreedAllocationNode);
+  }
+  else
+  {
+    text += "No page fault recorded.\n";
+  }
+  return text;
+}
+
+bool DXContext::RemoveDeviceForTesting()
+{
+  ComPtr<ID3D12Device5> device5;
+  if (FAILED(m_device.As(&device5)))
+    return false;
+  device5->RemoveDevice();
+  return true;
 }
 
 void DXContext::DeferResourceDestruction(ID3D12Resource* resource)
@@ -585,16 +765,45 @@ void DXContext::WaitForFence(u64 fence)
 
   // Try non-blocking check.
   m_completed_fence_value = m_fence->GetCompletedValue();
+  // A removed device's fences read all ones.
+  if (m_completed_fence_value == UINT64_MAX) [[unlikely]]
+    CheckDeviceLost("WaitForFence");
   if (m_completed_fence_value < fence)
   {
-    // Fall back to event.
+    // Fall back to event. Only this path blocks, so only it is reported as a GPU wait.
+    const u64 wait_start_us = Common::Timer::NowUs();
     HRESULT hr = m_fence->SetEventOnCompletion(fence, m_fence_event);
     ASSERT_MSG(VIDEO, SUCCEEDED(hr), "Failed to set fence event on completion: {}", DX12HRWrap(hr));
     WaitForSingleObject(m_fence_event, INFINITE);
     m_completed_fence_value = m_fence->GetCompletedValue();
+    VideoCommon::GPUWaitStats::RecordWait(Common::Timer::NowUs() - wait_start_us);
   }
 
-  // Release resources for as many command lists which have completed.
+  ReleaseCompletedCommandLists();
+}
+
+bool DXContext::PollFence(u64 fence)
+{
+  if (m_completed_fence_value >= fence)
+    return true;
+
+  // Whatever the answer, lists that completed since the last check are released now: a later
+  // WaitForFence() for them returns early on m_completed_fence_value and would not do it.
+  const u64 completed = m_fence->GetCompletedValue();
+  if (completed != m_completed_fence_value)
+  {
+    m_completed_fence_value = completed;
+    ReleaseCompletedCommandLists();
+  }
+  return m_completed_fence_value >= fence;
+}
+
+void DXContext::ReleaseCompletedCommandLists()
+{
+  // Release resources for as many command lists which have completed, oldest first. A list being
+  // recorded carries the not-yet-signalled current fence value, so a poll mid-list stops before
+  // it; only MoveToNextCommandList(), whose recycled list still holds its old completed value,
+  // reaches and releases the current list (last).
   u32 index = (m_current_command_list + 1) % m_num_command_lists;
   for (u32 i = 0; i < m_num_command_lists; i++)
   {

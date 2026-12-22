@@ -164,7 +164,7 @@ constexpr Common::EnumMap<char, ColorChannel::Alpha> rgba_swizzle{'r', 'g', 'b',
 
 // Bumped to 5: force shader regeneration to validate that family-mode overrides survive a
 // code_version change (exact hashes change, semantic family signatures do not).
-static constexpr u32 PIXEL_SHADER_CODE_VERSION = 6;
+static constexpr u32 PIXEL_SHADER_CODE_VERSION = 7;
 
 PixelShaderUid GetPixelShaderUid()
 {
@@ -342,6 +342,59 @@ void ClearUnusedPixelShaderUidBits(APIType api_type, const ShaderHostConfig& hos
   }
 }
 
+void WriteVRPassthroughAlpha(ShaderCode& out, std::string_view indent)
+{
+  // Sky as Passthrough: a sky draw is a camera window only above its eye's horizon, a line in
+  // framebuffer pixels (VertexManagerBase::SetVRSkyHorizon). Below it (the dome's lower half,
+  // the floor under the sea) it stays opaque, so the translucent water drawn over it does not
+  // show the camera feed.
+  // Above it the sky replaces the coverage, even translucent: what is behind a sky is the clear
+  // or another sky layer (the depth test keeps it off the level), the background it belongs to.
+  // Super Mario Sunshine draws its dome with alpha 0.8 over the clear, which kept a fifth of the
+  // clear's opaque coverage over the camera feed. vr_coverage_weight is the coverage output's .a,
+  // the weight the coverage blend gives the draw's value (GetVRCoverageBlendState's "over").
+  // A tint over the whole frame (cvr_coverage_tint) weighs 0 up to alpha 0.25 and 1 from 0.75.
+  out.Write("{0}float vr_passthrough_alpha = " I_VR_PASSTHROUGH_ALPHA ";\n"
+            "{0}float vr_coverage_weight = float(ocol0.a);\n"
+            "{0}if (" I_VR_COVERAGE_TINT " != 0.0)\n"
+            "{0}  vr_coverage_weight = clamp(vr_coverage_weight * 2.0 - 0.5, 0.0, 1.0);\n"
+            "{0}{{\n"
+            "{0}  float4 vr_horizon = " I_VR_SKY_HORIZON "[clamp(layer, 0, 1)];\n"
+            "{0}  if (vr_horizon.w != 0.0)\n"
+            "{0}  {{\n"
+            "{0}    if (dot(vr_horizon.xyz, float3(rawpos.xy, 1.0)) <= 0.0)\n"
+            "{0}      vr_passthrough_alpha = 1.0;\n"
+            "{0}    else\n"
+            "{0}      vr_coverage_weight = 1.0;\n"
+            "{0}  }}\n"
+            "{0}}}\n",
+            indent);
+}
+
+void WriteVRCoverageGlow(ShaderCode& out, VRCoverageGlow glow, bool use_dual_source,
+                         std::string_view indent)
+{
+  // A game's PassthroughGlows (VRCoverageGlow). A camera window is drawn black: a glow added over
+  // it later is its own light, the sky's colour does not show through it.
+  out.Write("{0}if (vr_passthrough_alpha == 0.0)\n"
+            "{0}  ocol0.rgb = float3(0.0, 0.0, 0.0);\n",
+            indent);
+  if (glow != VRCoverageGlow::AddOne && glow != VRCoverageGlow::AddSrcAlpha)
+    return;
+  // An additive draw: its coverage value is the light it adds, its brightest channel (the
+  // pipeline adds it over what is left: coverage + w * (1 - coverage)). The blend alpha is SRC1's
+  // with dual-source blending.
+  out.Write("{0}{{\n"
+            "{0}  float3 vr_added = ocol0.rgb * {1};\n"
+            "{0}  vr_passthrough_alpha = clamp(max(max(vr_added.r, vr_added.g), vr_added.b), 0.0, "
+            "1.0);\n"
+            "{0}}}\n",
+            indent,
+            glow == VRCoverageGlow::AddOne ? "1.0" :
+            use_dual_source                ? "float(ocol1.a)" :
+                                             "float(ocol0.a)");
+}
+
 void WritePixelShaderCommonHeader(ShaderCode& out, APIType api_type,
                                   const ShaderHostConfig& host_config, bool bounding_box)
 {
@@ -408,6 +461,9 @@ void WritePixelShaderCommonHeader(ShaderCode& out, APIType api_type,
             "\tfloat " I_VR_PASSTHROUGH_ALPHA ";\n"
             "\tfloat " I_VR_SCREEN_DEPTH_NEAR ";\n"
             "\tfloat " I_VR_SCREEN_DEPTH_RANGE ";\n"
+            "\tuint " I_VR_DRAW_ID ";\n"
+            "\tfloat4 " I_VR_SKY_HORIZON "[2];\n"
+            "\tfloat " I_VR_COVERAGE_TINT ";\n"
             "}};\n\n");
   out.Write("#define bpmem_combiners(i) (bpmem_pack1[(i)].xy)\n"
             "#define bpmem_tevind(i) (bpmem_pack1[(i)].z)\n"
@@ -572,8 +628,7 @@ uint WrapCoord(int coord, uint wrap, int size) {{
 
   out.Write("\nint4 sampleTexture(uint texmap, in sampler2DArray tex, int2 uv, int layer) {{\n");
 
-  if (host_config.vr_stereo && host_config.vk_multiview &&
-      (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
+  if (host_config.vk_multiview && (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
   {
     // Multiview renders one fragment shader invocation per eye, but most game textures are still
     // single-layer sampler2DArray views. Clamp per sampled texture so EFB/XFB/effect copies can
@@ -792,8 +847,7 @@ ShaderCode GeneratePixelShaderCode(APIType api_type, const ShaderHostConfig& hos
   const bool stereo = host_config.stereo;
   const u32 numStages = uid_data->genMode_numtevstages + 1;
 
-  if (host_config.vr_stereo && host_config.vk_multiview &&
-      (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
+  if (host_config.vk_multiview && (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
   {
     out.Write("#extension GL_EXT_multiview : require\n");
   }
@@ -1003,8 +1057,7 @@ ShaderCode GeneratePixelShaderCode(APIType api_type, const ShaderHostConfig& hos
     out.Write("\tfloat4 ocol1;\n");
   }
 
-  if (host_config.vr_stereo && host_config.vk_multiview &&
-      (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
+  if (host_config.vk_multiview && (api_type == APIType::OpenGL || api_type == APIType::Vulkan))
   {
     // Use the active multiview eye for stereo render targets. sampleTexture() clamps against the
     // actual texture depth, so normal single-layer textures stay on layer 0.
@@ -1190,13 +1243,17 @@ ShaderCode GeneratePixelShaderCode(APIType api_type, const ShaderHostConfig& hos
   // coverage' = a * target + (1 - a) * coverage. Transparent texels leave passthrough
   // visible; translucent texels over opaque content cannot punch holes. Opaque
   // pipelines disable blending on the coverage attachment, so .a is ignored there.
+  if (uid_data->vr_coverage_mode != VRPassthroughCoverageShaderMode::None)
+    WriteVRPassthroughAlpha(out, "\t");
   if (uid_data->vr_coverage_mode == VRPassthroughCoverageShaderMode::MRT)
   {
-    out.Write("\tvr_coverage = float4(" I_VR_PASSTHROUGH_ALPHA ", 0.0, 0.0, ocol0.a);\n");
+    if (uid_data->vr_coverage_glow != VRCoverageGlow::None)
+      WriteVRCoverageGlow(out, uid_data->vr_coverage_glow, use_dual_source, "\t");
+    out.Write("\tvr_coverage = float4(vr_passthrough_alpha, 0.0, 0.0, vr_coverage_weight);\n");
   }
   else if (uid_data->vr_coverage_mode == VRPassthroughCoverageShaderMode::CoverageOnly)
   {
-    out.Write("\tocol0 = float4(" I_VR_PASSTHROUGH_ALPHA ", 0.0, 0.0, ocol0.a);\n");
+    out.Write("\tocol0 = float4(vr_passthrough_alpha, 0.0, 0.0, vr_coverage_weight);\n");
   }
 
   if (uid_data->bounding_box)
@@ -1517,21 +1574,41 @@ static void WriteStage(ShaderCode& out, const pixel_shader_uid_data* uid_data, i
   if (ac.dest >= TevOutput::Color0)
     out.SetConstantsUsed(C_COLORS + u32(ac.dest.Value()), C_COLORS + u32(ac.dest.Value()));
 
+  const char* color_a = tev_c_input_table[cc.a];
+  const char* color_b = tev_c_input_table[cc.b];
+  const char* alpha_a = tev_a_input_table[ac.a];
+  const char* alpha_b = tev_a_input_table[ac.b];
+  if (DriverDetails::HasBug(DriverDetails::BUG_BROKEN_TEV_COLOR_ZERO))
+  {
+    // The Adreno shader compiler incorrectly optimizes the int3(0,0,0) constant, causing incorrect
+    // colors. To work around this, we trick the compiler by using konstLookup[8], which
+    // PixelShaderManager initializes to zero, to keep these inputs dependent on a uniform value.
+    // Slot 8 is safe because it is part of the invalid konst range (reads as zero on hardware).
+    // It is never written at runtime and therefore stays zero.
+    if (cc.a == TevColorArg::Zero)
+      color_a = "konstLookup[8].rgb";
+    if (cc.b == TevColorArg::Zero)
+      color_b = "konstLookup[8].rgb";
+    // The alpha inputs are miscompiled the same way. A wrong alpha fails the alpha test or blends
+    // to nothing, so whole objects disappear (Melee's shields, Sonic Riders: Zero Gravity's
+    // boards and rings).
+    if (ac.a == TevAlphaArg::Zero)
+      alpha_a = "konstLookup[8].a";
+    if (ac.b == TevAlphaArg::Zero)
+      alpha_b = "konstLookup[8].a";
+  }
+
   if (DriverDetails::HasBug(DriverDetails::BUG_BROKEN_VECTOR_BITWISE_AND))
   {
-    out.Write("\ttevin_a = int4({} & 255, {} & 255);\n", tev_c_input_table[cc.a],
-              tev_a_input_table[ac.a]);
-    out.Write("\ttevin_b = int4({} & 255, {} & 255);\n", tev_c_input_table[cc.b],
-              tev_a_input_table[ac.b]);
+    out.Write("\ttevin_a = int4({} & 255, {} & 255);\n", color_a, alpha_a);
+    out.Write("\ttevin_b = int4({} & 255, {} & 255);\n", color_b, alpha_b);
     out.Write("\ttevin_c = int4({} & 255, {} & 255);\n", tev_c_input_table[cc.c],
               tev_a_input_table[ac.c]);
   }
   else
   {
-    out.Write("\ttevin_a = int4({}, {})&int4(255, 255, 255, 255);\n", tev_c_input_table[cc.a],
-              tev_a_input_table[ac.a]);
-    out.Write("\ttevin_b = int4({}, {})&int4(255, 255, 255, 255);\n", tev_c_input_table[cc.b],
-              tev_a_input_table[ac.b]);
+    out.Write("\ttevin_a = int4({}, {})&int4(255, 255, 255, 255);\n", color_a, alpha_a);
+    out.Write("\ttevin_b = int4({}, {})&int4(255, 255, 255, 255);\n", color_b, alpha_b);
     out.Write("\ttevin_c = int4({}, {})&int4(255, 255, 255, 255);\n", tev_c_input_table[cc.c],
               tev_a_input_table[ac.c]);
   }

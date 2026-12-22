@@ -58,9 +58,9 @@
 #include "Common/MsgHandler.h"
 #include "Common/VR/OpenXRInputState.h"
 #include "Core/Core.h"
-#include "Core/HotkeyManager.h"
 #include "Core/HW/GCPad.h"
 #include "Core/HW/Wiimote.h"
+#include "Core/HotkeyManager.h"
 #include "Core/System.h"
 #include "InputCommon/ControlReference/ControlReference.h"
 #include "InputCommon/ControllerEmu/ControlGroup/Attachments.h"
@@ -71,6 +71,8 @@
 #include "VideoBackends/Vulkan/VulkanContext.h"
 #include "VideoCommon/VR/OpenXRBindingWizardModel.h"
 #include "VideoCommon/VR/OpenXRManager.h"
+#include "VideoCommon/VR/VRLaser.h"
+#include "VideoCommon/VR/VRPanelMath.h"
 #include "VideoCommon/VideoConfig.h"
 
 namespace VR
@@ -88,6 +90,11 @@ constexpr float UI_VERTICAL_OFFSET_METERS = 0.12f;
 constexpr float INPUT_NEUTRAL_THRESHOLD = 0.20f;
 
 std::atomic<bool> s_utility_session_active{false};
+// The session whose thread was started and not yet joined. The mutex also orders the joins of
+// Stop() and StopRunningSession(), and keeps the session alive while StopRunningSession() uses it:
+// the destructor's Stop() waits for it.
+std::mutex s_running_session_mutex;
+OpenXRUtilitySession* s_running_session = nullptr;
 thread_local VkResult s_imgui_vulkan_error = VK_SUCCESS;
 
 void RecordImGuiVulkanResult(VkResult result)
@@ -196,9 +203,7 @@ bool InputsAreNeutral(const Common::VR::OpenXRInputSnapshot& snapshot)
 {
   for (const auto& controller : snapshot.controllers)
   {
-    if (controller.primary_button || controller.secondary_button || controller.menu_button ||
-        controller.trigger_button || controller.squeeze_button || controller.thumbstick_button ||
-        controller.trigger_value > INPUT_NEUTRAL_THRESHOLD ||
+    if (controller.AnyButtonPressed() || controller.trigger_value > INPUT_NEUTRAL_THRESHOLD ||
         controller.squeeze_value > INPUT_NEUTRAL_THRESHOLD ||
         std::abs(controller.thumbstick_x) > INPUT_NEUTRAL_THRESHOLD ||
         std::abs(controller.thumbstick_y) > INPUT_NEUTRAL_THRESHOLD)
@@ -603,15 +608,6 @@ VkFormat SelectSwapchainFormat(XrSession session)
   return VK_FORMAT_UNDEFINED;
 }
 
-XrVector3f RotateVector(const XrQuaternionf& q, const XrVector3f& v)
-{
-  const XrVector3f qv{q.x, q.y, q.z};
-  const XrVector3f uv{qv.y * v.z - qv.z * v.y, qv.z * v.x - qv.x * v.z, qv.x * v.y - qv.y * v.x};
-  const XrVector3f uuv{qv.y * uv.z - qv.z * uv.y, qv.z * uv.x - qv.x * uv.z,
-                       qv.x * uv.y - qv.y * uv.x};
-  return {v.x + 2.0f * (q.w * uv.x + uuv.x), v.y + 2.0f * (q.w * uv.y + uuv.y),
-          v.z + 2.0f * (q.w * uv.z + uuv.z)};
-}
 }  // namespace
 
 struct OpenXRUtilitySession::Impl
@@ -641,6 +637,9 @@ struct OpenXRUtilitySession::Impl
   std::array<ImVec2, 2> pointer_positions{};
   std::array<bool, 2> pointer_visible{};
   std::array<bool, 2> pointer_pressed{};
+  // Each controller's laser beam (VR::Laser): its length to the panel, and its layer.
+  std::array<float, 2> pointer_lengths{};
+  std::array<XrCompositionLayerQuad, 2> beams{};
   size_t active_pointer_hand = 0;
   bool previous_pointer_down = false;
 
@@ -798,7 +797,8 @@ struct OpenXRUtilitySession::Impl
     info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
     info.format = static_cast<int64_t>(format);
     info.sampleCount = 1;
-    info.width = UI_WIDTH;
+    // The canvas, then the laser beams' texture strips (VR::Laser) beside it.
+    info.width = UI_WIDTH + Laser::STRIPS_WIDTH;
     info.height = UI_HEIGHT;
     info.faceCount = 1;
     info.arraySize = 1;
@@ -860,7 +860,7 @@ struct OpenXRUtilitySession::Impl
       framebuffer_info.renderPass = render_pass;
       framebuffer_info.attachmentCount = 1;
       framebuffer_info.pAttachments = &image.view;
-      framebuffer_info.width = UI_WIDTH;
+      framebuffer_info.width = UI_WIDTH + Laser::STRIPS_WIDTH;
       framebuffer_info.height = UI_HEIGHT;
       framebuffer_info.layers = 1;
       const VkResult framebuffer_result =
@@ -931,7 +931,10 @@ struct OpenXRUtilitySession::Impl
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.DisplaySize = {static_cast<float>(UI_WIDTH), static_cast<float>(UI_HEIGHT)};
+    io.DisplaySize = {static_cast<float>(UI_WIDTH + Laser::STRIPS_WIDTH),
+                      static_cast<float>(UI_HEIGHT)};
+    // Popups and tooltips stay on the canvas, off the strips.
+    ImGui::GetStyle().DisplaySafeAreaPadding.x = static_cast<float>(Laser::STRIPS_WIDTH) + 4.0f;
     std::string font_path = File::GetUserPath(D_LOAD_IDX) + "OSD_Font.ttf";
     if (!File::Exists(font_path))
       font_path = File::GetSysDirectory() + DIR_SEP + RESOURCES_DIR + DIR_SEP + "OSD_Font.ttf";
@@ -1003,24 +1006,18 @@ struct OpenXRUtilitySession::Impl
       const auto& controller = snapshot.controllers[hand];
       if (!controller.connected || !controller.aim_pose.valid)
         continue;
-      const auto& pose = controller.aim_pose;
-      const XrQuaternionf orientation{pose.orientation[0], pose.orientation[1], pose.orientation[2],
-                                      pose.orientation[3]};
-      const XrVector3f origin{pose.position[0], pose.position[1], pose.position[2]};
-      const XrVector3f direction = RotateVector(orientation, {0.0f, 0.0f, -1.0f});
-      if (std::abs(direction.z) < 0.0001f)
+      const std::optional<PanelMath::QuadHit> hit =
+          PanelMath::IntersectRayQuad(PanelMath::ToXrPose(controller.aim_pose), quad.pose);
+      if (!hit)
         continue;
-      const float t = (quad.pose.position.z - origin.z) / direction.z;
-      if (t <= 0.0f)
-        continue;
-      const float x = origin.x + direction.x * t - quad.pose.position.x;
-      const float y = origin.y + direction.y * t - quad.pose.position.y;
-      const float u = x / quad.size.width + 0.5f;
-      const float v = 0.5f - y / quad.size.height;
+      const float u = hit->x / quad.size.width + 0.5f;
+      const float v = 0.5f - hit->y / quad.size.height;
       if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f)
         continue;
       pointer_visible[hand] = true;
       pointer_positions[hand] = {u * UI_WIDTH, v * UI_HEIGHT};
+      pointer_lengths[hand] =
+          Laser::GetHitLength(PanelMath::ToXrPose(controller.aim_pose), quad.pose, *hit);
       pointer_pressed[hand] = controller.trigger_value > 0.55f || controller.trigger_button;
     }
 
@@ -1067,6 +1064,8 @@ struct OpenXRUtilitySession::Impl
   void DrawPointers() const
   {
     ImDrawList* draw_list = ImGui::GetForegroundDrawList();
+    // The laser beams' texture, beside the canvas.
+    Laser::DrawStrips(draw_list, static_cast<float>(UI_WIDTH), static_cast<float>(UI_HEIGHT));
     constexpr std::array<ImU32, 2> colors{IM_COL32(35, 210, 255, 255), IM_COL32(255, 170, 35, 255)};
     for (size_t hand = 0; hand < pointer_visible.size(); ++hand)
     {
@@ -1116,7 +1115,8 @@ struct OpenXRUtilitySession::Impl
 
     ImGui::SetCurrentContext(imgui_context);
     ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = {static_cast<float>(UI_WIDTH), static_cast<float>(UI_HEIGHT)};
+    io.DisplaySize = {static_cast<float>(UI_WIDTH + Laser::STRIPS_WIDTH),
+                      static_cast<float>(UI_HEIGHT)};
     io.DeltaTime = 1.0f / 72.0f;
     UpdatePointer();
     ImGui_ImplVulkan_NewFrame();
@@ -1130,10 +1130,21 @@ struct OpenXRUtilitySession::Impl
     VkRenderPassBeginInfo render_info{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     render_info.renderPass = render_pass;
     render_info.framebuffer = image.framebuffer;
-    render_info.renderArea.extent = {UI_WIDTH, UI_HEIGHT};
+    render_info.renderArea.extent = {UI_WIDTH + Laser::STRIPS_WIDTH, UI_HEIGHT};
     render_info.clearValueCount = 1;
     render_info.pClearValues = &clear;
     vkCmdBeginRenderPass(image.command_buffer, &render_info, VK_SUBPASS_CONTENTS_INLINE);
+    // The panel's background stops at the canvas: around the beams the strips are clear.
+    VkClearAttachment strip_clear{};
+    strip_clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    strip_clear.colorAttachment = 0;
+    strip_clear.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    VkClearRect strip_rect{};
+    strip_rect.rect.offset = {static_cast<int32_t>(UI_WIDTH), 0};
+    strip_rect.rect.extent = {Laser::STRIPS_WIDTH, UI_HEIGHT};
+    strip_rect.baseArrayLayer = 0;
+    strip_rect.layerCount = 1;
+    vkCmdClearAttachments(image.command_buffer, 1, &strip_clear, 1, &strip_rect);
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), image.command_buffer);
     vkCmdEndRenderPass(image.command_buffer);
     if (vkEndCommandBuffer(image.command_buffer) != VK_SUCCESS)
@@ -1179,6 +1190,26 @@ struct OpenXRUtilitySession::Impl
       if (XR_FAILED(xrReleaseSwapchainImage(swapchain, &release)) || !rendered)
         return false;
       layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad));
+
+      // Each controller's laser beam, over the panel: to the point it aims at, or a short one.
+      const auto snapshot = Common::VR::OpenXRInputState::GetSnapshot();
+      const auto& views = manager->GetEyeViews();
+      const XrVector3f eye{0.5f * (views[0].pose.position.x + views[1].pose.position.x),
+                           0.5f * (views[0].pose.position.y + views[1].pose.position.y),
+                           0.5f * (views[0].pose.position.z + views[1].pose.position.z)};
+      for (size_t hand = 0; hand < snapshot.controllers.size(); ++hand)
+      {
+        const auto& controller = snapshot.controllers[hand];
+        if (!controller.connected || !controller.aim_pose.valid)
+          continue;
+        const float length =
+            pointer_visible[hand] ? pointer_lengths[hand] : Laser::FREE_LENGTH_METERS;
+        beams[hand] =
+            Laser::MakeBeamLayer(manager->GetReferenceSpace(), swapchain,
+                                 Laser::GetStripRect(Laser::Style::Pointer, UI_WIDTH, UI_HEIGHT),
+                                 PanelMath::ToXrPose(controller.aim_pose), length, eye);
+        layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&beams[hand]));
+      }
     }
     return manager->EndFrame(layers);
   }
@@ -1378,7 +1409,9 @@ bool OpenXRUtilitySession::Start(OpenXRUtilitySessionTarget target)
 
   m_impl->target = target;
   m_impl->stop_requested.store(false, std::memory_order_release);
+  std::lock_guard lock(s_running_session_mutex);
   m_impl->thread = std::thread(&Impl::ThreadMain, m_impl.get());
+  s_running_session = this;
   return true;
 }
 
@@ -1394,9 +1427,26 @@ void OpenXRUtilitySession::RequestStop()
 
 void OpenXRUtilitySession::Stop()
 {
+  std::lock_guard lock(s_running_session_mutex);
+  StopThread();
+}
+
+void OpenXRUtilitySession::StopRunningSession()
+{
+  std::lock_guard lock(s_running_session_mutex);
+  if (!s_running_session)
+    return;
+  INFO_LOG_FMT(OPENXR, "OpenXR controller mapper: closed, a game starts.");
+  s_running_session->StopThread();
+}
+
+void OpenXRUtilitySession::StopThread()
+{
   RequestStop();
   if (m_impl->thread.joinable())
     m_impl->thread.join();
+  if (s_running_session == this)
+    s_running_session = nullptr;
   if (m_state.load(std::memory_order_acquire) == OpenXRUtilitySessionState::Starting)
     m_state.store(OpenXRUtilitySessionState::Idle, std::memory_order_release);
 }

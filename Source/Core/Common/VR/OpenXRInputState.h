@@ -19,6 +19,20 @@ struct OpenXRPoseState
   std::array<float, 4> orientation{0.0f, 0.0f, 0.0f, 1.0f};
 };
 
+// One eye's view as the headset renders it, relative to OpenXRInputSnapshot::head_view_pose
+// (whose orientation is the left eye's): canted displays (PSVR2) turn the eyes outward.
+struct OpenXREyeViewState
+{
+  bool valid = false;
+  // The field of view's half-angles in radians from the eye's axis: left and down negative.
+  float angle_left = 0.0f;
+  float angle_right = 0.0f;
+  float angle_up = 0.0f;
+  float angle_down = 0.0f;
+  // x, y, z, w relative to head_view_pose's orientation.
+  std::array<float, 4> orientation{0.0f, 0.0f, 0.0f, 1.0f};
+};
+
 struct OpenXRVelocityState
 {
   bool linear_valid = false;
@@ -46,6 +60,8 @@ struct OpenXRControllerState
   bool secondary_button = false;
   bool frame_x_button = false;
   bool frame_y_button = false;
+  bool button_3 = false;
+  bool button_4 = false;
   bool menu_button = false;
   bool system_button = false;
   bool view_button = false;
@@ -54,6 +70,7 @@ struct OpenXRControllerState
   bool dpad_down = false;
   bool dpad_left = false;
   bool dpad_right = false;
+  bool shoulder_button = false;
   bool trigger_button = false;
   bool squeeze_button = false;
   bool thumbstick_button = false;
@@ -63,15 +80,107 @@ struct OpenXRControllerState
   float thumbstick_x = 0.0f;
   float thumbstick_y = 0.0f;
   OpenXRPoseState aim_pose;
+  // Aim pose at the input sample time (measured "now") instead of the predicted display time.
+  // Pointing UIs ray-cast with it: prediction extrapolates fast wrist motion and sprays the ray.
+  OpenXRPoseState pointer_pose;
   OpenXRPoseState grip_pose;
   OpenXRVelocityState grip_velocity;
   OpenXRScreenHit screen_hit;
+  // The aim pose relative to the game camera, in meters (+X right, +Y up, -Z forward of the
+  // camera): the same chain the Controller Anchor and the eyes use (recenter, camera height and
+  // forward, Camera Anchor). Invalid in flat-screen mode, where there is no game view to match.
+  OpenXRPoseState view_pose;
+  // The same without the game camera's pitch that the VR view removes (a VR patch's camera pitch
+  // source): relative to the camera's level frame. Equal to view_pose without a source.
+  OpenXRPoseState level_view_pose;
+  // The aim pose relative to the camera rig, in meters, before the Camera Anchor (rig axes: +X
+  // right, +Y up, -Z forward, from the eyes' home position). view_pose is the latched anchor
+  // times this: a VR patch that composes its own anchor uses it with that anchor, the one of the
+  // game state it reads. Invalid in flat-screen mode.
+  OpenXRPoseState rig_pose;
+  // The screen's up axis in the reference space (unit; +Y while the screen stands upright). The
+  // virtual screen is turned up about the reference space's X axis by the Lean Back Angle and by
+  // that pitch, the flat panel by the Lean Back Angle about its own: the Wii Remote's tilt is read
+  // against the screen, as its pointer is.
+  std::array<float, 3> screen_up{0.0f, 1.0f, 0.0f};
+
+  // Whether a button is pressed, the analog trigger, squeeze and stick values aside. Every
+  // button is listed here and in ReleaseControls, so that a check of the controller at rest
+  // cannot miss one.
+  bool AnyButtonPressed() const
+  {
+    return primary_button || secondary_button || button_3 || button_4 || menu_button ||
+           shoulder_button || trigger_button || squeeze_button || thumbstick_button ||
+           frame_x_button || frame_y_button || system_button || view_button || bumper_button ||
+           dpad_up || dpad_down || dpad_left || dpad_right;
+  }
+
+  // What a controller at rest reads: buttons released, trigger and squeeze let go, the stick
+  // centred and no motion. The poses are kept.
+  void ReleaseControls()
+  {
+    primary_button = false;
+    secondary_button = false;
+    button_3 = false;
+    button_4 = false;
+    menu_button = false;
+    shoulder_button = false;
+    trigger_button = false;
+    squeeze_button = false;
+    thumbstick_button = false;
+    frame_x_button = false;
+    frame_y_button = false;
+    system_button = false;
+    view_button = false;
+    bumper_button = false;
+    dpad_up = false;
+    dpad_down = false;
+    dpad_left = false;
+    dpad_right = false;
+    trigger_value = 0.0f;
+    squeeze_value = 0.0f;
+    squeeze_force = 0.0f;
+    thumbstick_x = 0.0f;
+    thumbstick_y = 0.0f;
+    grip_velocity = {};
+  }
+};
+
+// In-game VR menu state, decided on the input thread from the raw controller state.
+struct OpenXRMenuInput
+{
+  bool open = false;
+  // Game-facing input reads as neutral: the menu is open, or a button pressed while it was
+  // open (including the one that closed it) is still held.
+  bool input_withheld = false;
+  // The menu is capturing a VR controller input to bind to an emulated control: the menu's own
+  // buttons are suspended, the OpenXR input device reports the raw controllers, and the game's
+  // controls are gated closed instead.
+  bool binding_capture = false;
+  // Increments each time the menu opens.
+  uint32_t open_serial = 0;
+  // Per hand (0 = left, 1 = right): monotonic counts of select presses/releases (trigger or
+  // A/X) and the accumulated scroll in wheel steps. Readers diff them against their previous
+  // read, so a click shorter than the reader's frame is never lost.
+  std::array<uint32_t, 2> select_presses{};
+  std::array<uint32_t, 2> select_releases{};
+  std::array<float, 2> wheel_steps{};
 };
 
 struct OpenXRInputSnapshot
 {
   std::array<OpenXRControllerState, 2> controllers{};
   OpenXRPoseState head_pose;  // HMD head orientation for IR pointer reference
+  // The center of the eyes relative to the game camera, in meters, by the chain of
+  // OpenXRControllerState::view_pose: where the eyes render from. Invalid in flat-screen mode.
+  OpenXRPoseState head_view_pose;
+  // The game units per meter the view poses were computed with (the Camera Anchor's own scale
+  // while it holds the camera); 0 before any.
+  float view_units_per_meter = 0.0f;
+  // The center of the eyes relative to the camera rig (OpenXRControllerState::rig_pose).
+  OpenXRPoseState head_rig_pose;
+  // The left and right eyes' views (fields of view and orientations relative to head_view_pose).
+  std::array<OpenXREyeViewState, 2> eye_views{};
   bool runtime_active = false;
   uint64_t generation = 0;
   std::array<std::string, 2> interaction_profiles;  // Active profile path per hand
@@ -79,20 +188,53 @@ struct OpenXRInputSnapshot
   // XrTime (nanoseconds) the poses/velocities were sampled at. Consumers differentiating
   // velocities should use deltas of this instead of wall-clock time. 0 when unavailable.
   int64_t sample_time_ns = 0;
+  OpenXRMenuInput menu;
 };
 
 struct OpenXRHapticsState
 {
   std::array<float, 2> amplitude{};
+  // One-shot UI pulses (VR menu clicks), consumed by the input thread.
+  std::array<float, 2> pulse_amplitude{};
+  std::array<int64_t, 2> pulse_duration_ns{};
 };
 
 class OpenXRInputState final
 {
 public:
+  // The raw controller state, for the VR menu, controller-bound rendering (Controller Anchor)
+  // and diagnostics.
   static OpenXRInputSnapshot GetSnapshot()
   {
     std::lock_guard lk(s_state_mutex);
     return s_state;
+  }
+
+  // What the emulated controllers see. While the VR menu withholds input, buttons and sticks
+  // read as released and the poses stay where they were when the menu opened, so motion reads
+  // as at rest and the Wii pointer holds still.
+  static OpenXRInputSnapshot GetGameSnapshot()
+  {
+    std::lock_guard lk(s_state_mutex);
+    if (!s_state.menu.input_withheld)
+      return s_state;
+
+    OpenXRInputSnapshot snapshot = s_state;
+    for (size_t hand = 0; hand < snapshot.controllers.size(); ++hand)
+    {
+      OpenXRControllerState& controller = snapshot.controllers[hand];
+      const OpenXRControllerState& frozen = s_frozen_controllers[hand];
+      controller.ReleaseControls();
+      controller.aim_pose = frozen.aim_pose;
+      controller.view_pose = frozen.view_pose;
+      controller.level_view_pose = frozen.level_view_pose;
+      controller.rig_pose = frozen.rig_pose;
+      controller.screen_up = frozen.screen_up;
+      controller.pointer_pose = frozen.pointer_pose;
+      controller.grip_pose = frozen.grip_pose;
+      controller.screen_hit = frozen.screen_hit;
+    }
+    return snapshot;
   }
 
   static void SetControllers(const std::array<OpenXRControllerState, 2>& controllers,
@@ -107,15 +249,26 @@ public:
   }
 
   static void SetControllers(const std::array<OpenXRControllerState, 2>& controllers,
-                             bool runtime_active,
-                             const OpenXRPoseState& head_pose,
-                             const std::array<std::string, 2>& profiles,
-                             bool focused,
-                             int64_t sample_time_ns = 0)
+                             bool runtime_active, const OpenXRPoseState& head_pose,
+                             const OpenXRPoseState& head_view_pose,
+                             const std::array<std::string, 2>& profiles, bool focused,
+                             int64_t sample_time_ns = 0, const OpenXRMenuInput& menu = {},
+                             float view_units_per_meter = 0.0f,
+                             const OpenXRPoseState& head_rig_pose = {},
+                             const std::array<OpenXREyeViewState, 2>& eye_views = {})
   {
     std::lock_guard lk(s_state_mutex);
+    // Freeze the last sample from before input was withheld: the sample that opened the
+    // menu already carries the press.
+    if (menu.input_withheld && !s_state.menu.input_withheld)
+      s_frozen_controllers = s_state.controllers;
+    s_state.menu = menu;
     s_state.controllers = controllers;
     s_state.head_pose = head_pose;
+    s_state.head_view_pose = head_view_pose;
+    s_state.view_units_per_meter = view_units_per_meter;
+    s_state.head_rig_pose = head_rig_pose;
+    s_state.eye_views = eye_views;
     s_state.runtime_active = runtime_active;
     s_state.interaction_profiles = profiles;
     s_state.session_focused = focused;
@@ -131,6 +284,12 @@ public:
 
     s_state.session_focused = focused;
     ++s_state.generation;
+  }
+
+  static bool IsBindingCaptureActive()
+  {
+    std::lock_guard lk(s_state_mutex);
+    return s_state.menu.binding_capture;
   }
 
   static std::string GetDiagnosticString()
@@ -185,6 +344,27 @@ public:
     s_haptics.amplitude[hand_index] = Clamp01(amplitude);
   }
 
+  // Queue a single short vibration on one hand (UI feedback), independent of game rumble.
+  static void PulseHaptic(std::size_t hand_index, float amplitude, int64_t duration_ns)
+  {
+    if (hand_index >= s_haptics.pulse_amplitude.size())
+      return;
+
+    std::lock_guard lk(s_state_mutex);
+    s_haptics.pulse_amplitude[hand_index] = Clamp01(amplitude);
+    s_haptics.pulse_duration_ns[hand_index] = duration_ns;
+  }
+
+  // Returns the haptics state and clears the queued one-shot pulses.
+  static OpenXRHapticsState TakeHaptics()
+  {
+    std::lock_guard lk(s_state_mutex);
+    const OpenXRHapticsState haptics = s_haptics;
+    s_haptics.pulse_amplitude = {};
+    s_haptics.pulse_duration_ns = {};
+    return haptics;
+  }
+
 private:
   static float Clamp01(float value)
   {
@@ -197,6 +377,7 @@ private:
 
   static inline std::mutex s_state_mutex;
   static inline OpenXRInputSnapshot s_state{};
+  static inline std::array<OpenXRControllerState, 2> s_frozen_controllers{};
   static inline OpenXRHapticsState s_haptics{};
 };
 }  // namespace Common::VR

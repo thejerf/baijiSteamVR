@@ -4,6 +4,7 @@
 #include "Core/ConfigManager.h"
 
 #include <algorithm>
+#include <fmt/format.h>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -13,8 +14,6 @@
 #include <string>
 #include <string_view>
 #include <variant>
-
-#include <fmt/format.h>
 
 #include "AudioCommon/AudioCommon.h"
 
@@ -154,12 +153,15 @@ static void ClearAppliedVRSetting(const char* key, const Config::Info<T>& info)
     Config::DeleteKey(Config::LayerType::CurrentRun, info);
 }
 
-static void ClearAppliedVRSettings()
+static void ClearAppliedVRSettings(bool emulation_started)
 {
-  ClearAppliedVRSetting("EnableOpenXR", Config::GFX_VR_ENABLE_OPENXR);
-  ClearAppliedVRSetting("FlatScreen", Config::GFX_VR_FLAT_SCREEN);
-  ClearAppliedVRSetting("StereoScreen", Config::GFX_VR_STEREO_SCREEN);
-  ClearAppliedVRSetting("PresentationMode", Config::GFX_VR_PRESENTATION_MODE);
+  if (!emulation_started)
+  {
+    ClearAppliedVRSetting("EnableOpenXR", Config::GFX_VR_ENABLE_OPENXR);
+    ClearAppliedVRSetting("FlatScreen", Config::GFX_VR_FLAT_SCREEN);
+    ClearAppliedVRSetting("StereoScreen", Config::GFX_VR_STEREO_SCREEN);
+    ClearAppliedVRSetting("PresentationMode", Config::GFX_VR_PRESENTATION_MODE);
+  }
   ClearAppliedVRSetting("UnitsPerMeter", Config::GFX_VR_UNITS_PER_METER);
   ClearAppliedVRSetting("StereoSeparation", Config::GFX_VR_STEREO_SEPARATION);
   ClearAppliedVRSetting("EnableLeanBackAngle", Config::GFX_VR_ENABLE_LEAN_BACK_ANGLE);
@@ -174,15 +176,29 @@ static void ClearAppliedVRSettings()
   ClearAppliedVRSetting("VirtualScreen", Config::GFX_VR_VIRTUAL_SCREEN);
   ClearAppliedVRSetting("ScreenDistance", Config::GFX_VR_SCREEN_DISTANCE);
   ClearAppliedVRSetting("ScreenSize", Config::GFX_VR_SCREEN_SIZE);
+  ClearAppliedVRSetting("PointerTopYawRange", Config::GFX_VR_POINTER_TOP_YAW_RANGE);
+  ClearAppliedVRSetting("PointerTopPitchRange", Config::GFX_VR_POINTER_TOP_PITCH_RANGE);
+  ClearAppliedVRSetting("PointerTopBarElevation", Config::GFX_VR_POINTER_TOP_BAR_ELEVATION);
+  ClearAppliedVRSetting("PointerBottomYawRange", Config::GFX_VR_POINTER_BOTTOM_YAW_RANGE);
+  ClearAppliedVRSetting("PointerBottomPitchRange", Config::GFX_VR_POINTER_BOTTOM_PITCH_RANGE);
+  ClearAppliedVRSetting("PointerBottomBarElevation", Config::GFX_VR_POINTER_BOTTOM_BAR_ELEVATION);
   ClearAppliedVRSetting("HeadLockedCurvature", Config::GFX_VR_HEAD_LOCKED_CURVATURE);
   ClearAppliedVRSetting("DontClearScreen", Config::GFX_VR_DONT_CLEAR_SCREEN);
   ClearAppliedVRSetting("LoadCustomShaders", Config::GFX_VR_LOAD_CUSTOM_SHADERS);
-  ClearAppliedVRSetting("DisableCPUCull", Config::GFX_VR_DISABLE_CPU_CULL);
+  ClearAppliedVRSetting("HeadCPUCull", Config::GFX_VR_HEAD_CPU_CULL);
+  ClearAppliedVRSetting("NonBlockingEFBAccess", Config::GFX_VR_NONBLOCKING_EFB_ACCESS);
+  ClearAppliedVRSetting("AsyncEFBCopies", Config::GFX_VR_ASYNC_EFB_COPIES);
+  ClearAppliedVRSetting("NonBlockingPerfQueries", Config::GFX_VR_NONBLOCKING_PERF_QUERIES);
   ClearAppliedVRSetting("MirrorView", Config::GFX_VR_MIRROR_VIEW);
   ClearAppliedVRSetting("ReferenceSpaceMode", Config::GFX_VR_REFERENCE_SPACE_MODE);
   ClearAppliedVRSetting("TrackingMode", Config::GFX_VR_TRACKING_MODE);
   ClearAppliedVRSetting("UseOpenXRPlaySpaceCenter", Config::GFX_VR_USE_OPENXR_PLAY_SPACE_CENTER);
   ClearAppliedVRSetting("EagerHeartbeat", Config::GFX_VR_EAGER_HEARTBEAT);
+  ClearAppliedVRSetting("FrameInterpolation", Config::GFX_VR_FRAME_INTERPOLATION);
+  ClearAppliedVRSetting("FrameInterpolationCameraEstimate",
+                        Config::GFX_VR_FRAME_INTERPOLATION_CAMERA_ESTIMATE);
+  ClearAppliedVRSetting("FrameInterpolationVertexBlends",
+                        Config::GFX_VR_FRAME_INTERPOLATION_VERTEX_BLENDS);
   ClearAppliedVRSetting("ForcedVBIFrequency", Config::GFX_VR_FORCED_VBI_FREQUENCY);
   ClearAppliedVRSetting("AutoVBIFromHMD", Config::GFX_VR_AUTO_VBI_FROM_HMD);
   ClearAppliedVRSetting("ExactScreenDepth", Config::GFX_VR_EXACT_SCREEN_DEPTH);
@@ -194,9 +210,18 @@ static void ClearAppliedVRSettings()
   ClearAppliedVRSetting("DetectRenderTargets", Config::GFX_VR_DETECT_RENDER_TARGETS);
   ClearAppliedVRSetting("OrthoScissorFix", Config::GFX_VR_ORTHO_SCISSOR_FIX);
   ClearAppliedVRSetting("DetectSkybox", Config::GFX_VR_DETECT_SKYBOX);
+  ClearAppliedVRSetting("SkyboxMaxOffset", Config::GFX_VR_SKYBOX_MAX_OFFSET);
+  ClearAppliedVRSetting("SkyMaxRelativeOffset", Config::GFX_VR_SKY_MAX_RELATIVE_OFFSET);
+  ClearAppliedVRSetting("SceneHUDDepth", Config::GFX_VR_SCENE_HUD_DEPTH);
+  ClearAppliedVRSetting("OpenSceneWindows", Config::GFX_VR_OPEN_SCENE_WINDOWS);
+  ClearAppliedVRSetting("N64FOV", Config::GFX_VR_N64_FOV);
+  ClearAppliedVRSetting("SkipBackgroundFill", Config::GFX_VR_SKIP_BACKGROUND_FILL);
   ClearAppliedVRSetting("MetroidThermalVisorFix", Config::GFX_VR_METROID_THERMAL_VISOR_FIX);
   ClearAppliedVRSetting("MetroidD3DThermalPaletteFix",
                         Config::GFX_VR_METROID_D3D_THERMAL_PALETTE_FIX);
+  ClearAppliedVRSetting("GazeRamCopies", Config::GFX_VR_GAZE_RAM_COPIES);
+  ClearAppliedVRSetting("PerEyeScreenCopies", Config::GFX_VR_PER_EYE_SCREEN_COPIES);
+  ClearAppliedVRSetting("PerEyeScreenTexCoords", Config::GFX_VR_PER_EYE_SCREEN_TEX_COORDS);
   ClearAppliedVRSetting("ClearEFBCopies", Config::GFX_VR_CLEAR_EFB_COPIES);
   ClearAppliedVRSetting("Gamma", Config::GFX_VR_GAMMA);
   ClearAppliedVRSetting("UseVulkanMultiview", Config::GFX_VR_USE_VULKAN_MULTIVIEW);
@@ -207,6 +232,9 @@ static void ClearAppliedVRSettings()
   ClearAppliedVRSetting("FoveateEFB", Config::GFX_VR_EFB_FOVEATION);
   ClearAppliedVRSetting("Passthrough", Config::GFX_VR_PASSTHROUGH);
   ClearAppliedVRSetting("ARMode", Config::GFX_VR_PASSTHROUGH);
+  ClearAppliedVRSetting("PassthroughSky", Config::GFX_VR_PASSTHROUGH_SKY);
+  ClearAppliedVRSetting("PassthroughWholeSky", Config::GFX_VR_PASSTHROUGH_WHOLE_SKY);
+  ClearAppliedVRSetting("PassthroughGlows", Config::GFX_VR_PASSTHROUGH_GLOWS);
   ClearAppliedVRSetting("PassthroughRemoveBlackBackground",
                         Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_BG);
   ClearAppliedVRSetting("PassthroughRemoveBlackEFBClears",
@@ -232,16 +260,24 @@ static void ApplyVRSetting(const VRSettingMap& values, const char* key, const Co
     Config::DeleteKey(Config::LayerType::CurrentRun, info);
 }
 
-static void ApplyGameVRConfigOverrides(std::string_view game_id, std::optional<u16> revision)
+// EnableOpenXR and FlatScreen choose stereo or the flat panel when the video backend starts, so
+// once emulation has started a game INI no longer changes them: a disc started from the Wii System
+// Menu stays on the menu's flat panel. The user can still switch between VR stereo and the flat
+// screen from the in-game VR menu (not on OpenGL, which sets up its depth for one mode at start).
+static void ApplyGameVRConfigOverrides(std::string_view game_id, std::optional<u16> revision,
+                                       bool emulation_started)
 {
   const Config::ConfigChangeCallbackGuard guard;
-  ClearAppliedVRSettings();
+  ClearAppliedVRSettings(emulation_started);
   const VRSettingMap values = LoadVRSettingsFromINI(game_id, revision);
 
-  ApplyVRSetting(values, "EnableOpenXR", Config::GFX_VR_ENABLE_OPENXR);
-  ApplyVRSetting(values, "FlatScreen", Config::GFX_VR_FLAT_SCREEN);
-  ApplyVRSetting(values, "StereoScreen", Config::GFX_VR_STEREO_SCREEN);
-  ApplyVRSetting(values, "PresentationMode", Config::GFX_VR_PRESENTATION_MODE);
+  if (!emulation_started)
+  {
+    ApplyVRSetting(values, "EnableOpenXR", Config::GFX_VR_ENABLE_OPENXR);
+    ApplyVRSetting(values, "FlatScreen", Config::GFX_VR_FLAT_SCREEN);
+    ApplyVRSetting(values, "StereoScreen", Config::GFX_VR_STEREO_SCREEN);
+    ApplyVRSetting(values, "PresentationMode", Config::GFX_VR_PRESENTATION_MODE);
+  }
   ApplyVRSetting(values, "UnitsPerMeter", Config::GFX_VR_UNITS_PER_METER);
   ApplyVRSetting(values, "StereoSeparation", Config::GFX_VR_STEREO_SEPARATION);
   ApplyVRSetting(values, "EnableLeanBackAngle", Config::GFX_VR_ENABLE_LEAN_BACK_ANGLE);
@@ -256,15 +292,42 @@ static void ApplyGameVRConfigOverrides(std::string_view game_id, std::optional<u
   ApplyVRSetting(values, "VirtualScreen", Config::GFX_VR_VIRTUAL_SCREEN);
   ApplyVRSetting(values, "ScreenDistance", Config::GFX_VR_SCREEN_DISTANCE);
   ApplyVRSetting(values, "ScreenSize", Config::GFX_VR_SCREEN_SIZE);
+  ApplyVRSetting(values, "PointerTopYawRange", Config::GFX_VR_POINTER_TOP_YAW_RANGE);
+  ApplyVRSetting(values, "PointerTopPitchRange", Config::GFX_VR_POINTER_TOP_PITCH_RANGE);
+  ApplyVRSetting(values, "PointerTopBarElevation", Config::GFX_VR_POINTER_TOP_BAR_ELEVATION);
+  ApplyVRSetting(values, "PointerBottomYawRange", Config::GFX_VR_POINTER_BOTTOM_YAW_RANGE);
+  ApplyVRSetting(values, "PointerBottomPitchRange", Config::GFX_VR_POINTER_BOTTOM_PITCH_RANGE);
+  ApplyVRSetting(values, "PointerBottomBarElevation", Config::GFX_VR_POINTER_BOTTOM_BAR_ELEVATION);
   ApplyVRSetting(values, "HeadLockedCurvature", Config::GFX_VR_HEAD_LOCKED_CURVATURE);
   ApplyVRSetting(values, "DontClearScreen", Config::GFX_VR_DONT_CLEAR_SCREEN);
   ApplyVRSetting(values, "LoadCustomShaders", Config::GFX_VR_LOAD_CUSTOM_SHADERS);
-  ApplyVRSetting(values, "DisableCPUCull", Config::GFX_VR_DISABLE_CPU_CULL);
+  ApplyVRSetting(values, "HeadCPUCull", Config::GFX_VR_HEAD_CPU_CULL);
+  // Older per-game files: "DisableCPUCull = True" switched VR CPU culling off.
+  if (!values.contains("HeadCPUCull"))
+  {
+    if (const auto it = values.find("DisableCPUCull"); it != values.end())
+    {
+      bool disable = false;
+      if (TryParse(it->second, &disable))
+      {
+        Config::SetCurrent(Config::GFX_VR_HEAD_CPU_CULL, !disable);
+        s_applied_vr_settings.insert("HeadCPUCull");
+      }
+    }
+  }
+  ApplyVRSetting(values, "NonBlockingEFBAccess", Config::GFX_VR_NONBLOCKING_EFB_ACCESS);
+  ApplyVRSetting(values, "AsyncEFBCopies", Config::GFX_VR_ASYNC_EFB_COPIES);
+  ApplyVRSetting(values, "NonBlockingPerfQueries", Config::GFX_VR_NONBLOCKING_PERF_QUERIES);
   ApplyVRSetting(values, "MirrorView", Config::GFX_VR_MIRROR_VIEW);
   ApplyVRSetting(values, "ReferenceSpaceMode", Config::GFX_VR_REFERENCE_SPACE_MODE);
   ApplyVRSetting(values, "TrackingMode", Config::GFX_VR_TRACKING_MODE);
   ApplyVRSetting(values, "UseOpenXRPlaySpaceCenter", Config::GFX_VR_USE_OPENXR_PLAY_SPACE_CENTER);
   ApplyVRSetting(values, "EagerHeartbeat", Config::GFX_VR_EAGER_HEARTBEAT);
+  ApplyVRSetting(values, "FrameInterpolation", Config::GFX_VR_FRAME_INTERPOLATION);
+  ApplyVRSetting(values, "FrameInterpolationCameraEstimate",
+                 Config::GFX_VR_FRAME_INTERPOLATION_CAMERA_ESTIMATE);
+  ApplyVRSetting(values, "FrameInterpolationVertexBlends",
+                 Config::GFX_VR_FRAME_INTERPOLATION_VERTEX_BLENDS);
   const bool has_forced_vbi_frequency = values.find("ForcedVBIFrequency") != values.end();
   ApplyVRSetting(values, "ForcedVBIFrequency", Config::GFX_VR_FORCED_VBI_FREQUENCY);
   if (!has_forced_vbi_frequency)
@@ -278,6 +341,12 @@ static void ApplyGameVRConfigOverrides(std::string_view game_id, std::optional<u
   ApplyVRSetting(values, "DetectRenderTargets", Config::GFX_VR_DETECT_RENDER_TARGETS);
   ApplyVRSetting(values, "OrthoScissorFix", Config::GFX_VR_ORTHO_SCISSOR_FIX);
   ApplyVRSetting(values, "DetectSkybox", Config::GFX_VR_DETECT_SKYBOX);
+  ApplyVRSetting(values, "SkyboxMaxOffset", Config::GFX_VR_SKYBOX_MAX_OFFSET);
+  ApplyVRSetting(values, "SkyMaxRelativeOffset", Config::GFX_VR_SKY_MAX_RELATIVE_OFFSET);
+  ApplyVRSetting(values, "SceneHUDDepth", Config::GFX_VR_SCENE_HUD_DEPTH);
+  ApplyVRSetting(values, "OpenSceneWindows", Config::GFX_VR_OPEN_SCENE_WINDOWS);
+  ApplyVRSetting(values, "N64FOV", Config::GFX_VR_N64_FOV);
+  ApplyVRSetting(values, "SkipBackgroundFill", Config::GFX_VR_SKIP_BACKGROUND_FILL);
   const bool has_d3d_thermal_palette_fix =
       values.find("MetroidD3DThermalPaletteFix") != values.end();
   ApplyVRSetting(values, "MetroidThermalVisorFix", Config::GFX_VR_METROID_THERMAL_VISOR_FIX);
@@ -293,6 +362,9 @@ static void ApplyGameVRConfigOverrides(std::string_view game_id, std::optional<u
       s_applied_vr_settings.insert("MetroidD3DThermalPaletteFix");
     }
   }
+  ApplyVRSetting(values, "GazeRamCopies", Config::GFX_VR_GAZE_RAM_COPIES);
+  ApplyVRSetting(values, "PerEyeScreenCopies", Config::GFX_VR_PER_EYE_SCREEN_COPIES);
+  ApplyVRSetting(values, "PerEyeScreenTexCoords", Config::GFX_VR_PER_EYE_SCREEN_TEX_COORDS);
   ApplyVRSetting(values, "ClearEFBCopies", Config::GFX_VR_CLEAR_EFB_COPIES);
   ApplyVRSetting(values, "Gamma", Config::GFX_VR_GAMMA);
   ApplyVRSetting(values, "UseVulkanMultiview", Config::GFX_VR_USE_VULKAN_MULTIVIEW);
@@ -306,6 +378,9 @@ static void ApplyGameVRConfigOverrides(std::string_view game_id, std::optional<u
   // Legacy key from before the XR_FB_passthrough rework.
   if (!has_passthrough)
     ApplyVRSetting(values, "ARMode", Config::GFX_VR_PASSTHROUGH);
+  ApplyVRSetting(values, "PassthroughSky", Config::GFX_VR_PASSTHROUGH_SKY);
+  ApplyVRSetting(values, "PassthroughWholeSky", Config::GFX_VR_PASSTHROUGH_WHOLE_SKY);
+  ApplyVRSetting(values, "PassthroughGlows", Config::GFX_VR_PASSTHROUGH_GLOWS);
   ApplyVRSetting(values, "PassthroughRemoveBlackBackground",
                  Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_BG);
   ApplyVRSetting(values, "PassthroughRemoveBlackEFBClears",
@@ -403,6 +478,27 @@ const std::string SConfig::GetGameTDBID() const
   return m_gametdb_id;
 }
 
+const std::string SConfig::GetGameIDElfDol() const
+{
+  std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
+  return m_game_id_elf_dol;
+}
+
+const std::string SConfig::GetGameIDForTextures() const
+{
+  return GetGameIDsForTextures().front();
+}
+
+const std::vector<std::string> SConfig::GetGameIDsForTextures() const
+{
+  std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
+
+  if (m_game_id_elf_dol.empty())
+    return {m_game_id};
+
+  return {fmt::format("{}-{}", m_game_id_elf_dol, m_game_id), m_game_id};
+}
+
 const std::string SConfig::GetTitleName() const
 {
   std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
@@ -427,27 +523,36 @@ u16 SConfig::GetRevision() const
   return m_revision;
 }
 
+u32 SConfig::GetSimulatedMemorySize() const
+{
+  std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
+  return m_simulated_memory_size;
+}
+
 void SConfig::ResetRunningGameMetadata()
 {
   std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
-  SetRunningGameMetadata("00000000", "", 0, 0, DiscIO::Region::Unknown);
+  SetRunningGameMetadata("00000000", "", 0, 0, DiscIO::Region::Unknown, 0);
+  SetElfDolID("");
 }
 
 void SConfig::SetRunningGameMetadata(const DiscIO::Volume& volume,
                                      const DiscIO::Partition& partition)
 {
   std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
+
   if (partition == volume.GetGamePartition())
   {
     SetRunningGameMetadata(volume.GetGameID(), volume.GetGameTDBID(),
                            volume.GetTitleID().value_or(0), volume.GetRevision().value_or(0),
-                           volume.GetRegion());
+                           volume.GetRegion(), volume.GetSimulatedMemorySize());
   }
   else
   {
     SetRunningGameMetadata(volume.GetGameID(partition), volume.GetGameTDBID(partition),
                            volume.GetTitleID(partition).value_or(0),
-                           volume.GetRevision(partition).value_or(0), volume.GetRegion());
+                           volume.GetRevision(partition).value_or(0), volume.GetRegion(),
+                           volume.GetSimulatedMemorySize());
   }
 }
 
@@ -465,26 +570,29 @@ void SConfig::SetRunningGameMetadata(const IOS::ES::TMDReader& tmd, DiscIO::Plat
   {
     // If not launching a disc game, just read everything from the TMD.
     SetRunningGameMetadata(tmd.GetGameID(), tmd.GetGameTDBID(), tmd_title_id, tmd.GetTitleVersion(),
-                           tmd.GetRegion());
+                           tmd.GetRegion(), 0);
   }
 }
 
 void SConfig::SetRunningGameMetadata(const std::string& game_id)
 {
   std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
-  SetRunningGameMetadata(game_id, "", 0, 0, DiscIO::Region::Unknown);
+  SetRunningGameMetadata(game_id, "", 0, 0, DiscIO::Region::Unknown, 0);
 }
 
 void SConfig::SetRunningGameMetadata(const std::string& game_id, const std::string& gametdb_id,
-                                     u64 title_id, u16 revision, DiscIO::Region region)
+                                     u64 title_id, u16 revision, DiscIO::Region region,
+                                     u32 simulated_memory_size)
 {
   std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
   const bool was_changed = m_game_id != game_id || m_gametdb_id != gametdb_id ||
-                           m_title_id != title_id || m_revision != revision;
+                           m_title_id != title_id || m_revision != revision ||
+                           m_simulated_memory_size != simulated_memory_size;
   m_game_id = game_id;
   m_gametdb_id = gametdb_id;
   m_title_id = title_id;
   m_revision = revision;
+  m_simulated_memory_size = simulated_memory_size;
 
   if (game_id.length() == 6)
   {
@@ -526,7 +634,8 @@ void SConfig::SetRunningGameMetadata(const std::string& game_id, const std::stri
 
   Config::AddLayer(ConfigLoaders::GenerateGlobalGameConfigLoader(game_id, revision));
   Config::AddLayer(ConfigLoaders::GenerateLocalGameConfigLoader(game_id, revision));
-  ApplyGameVRConfigOverrides(game_id, revision == 0 ? std::nullopt : std::make_optional(revision));
+  ApplyGameVRConfigOverrides(game_id, revision == 0 ? std::nullopt : std::make_optional(revision),
+                             is_running_or_starting);
 
   if (is_running_or_starting)
     DolphinAnalytics::Instance().ReportGameStart();
@@ -536,7 +645,14 @@ void SConfig::ReloadGameVRConfigOverrides()
 {
   std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
   ApplyGameVRConfigOverrides(m_game_id,
-                             m_revision == 0 ? std::nullopt : std::make_optional(m_revision));
+                             m_revision == 0 ? std::nullopt : std::make_optional(m_revision),
+                             Core::IsRunningOrStarting(Core::System::GetInstance()));
+}
+
+void SConfig::SetElfDolID(const std::string& game_id)
+{
+  std::lock_guard<std::recursive_mutex> lock(m_metadata_lock);
+  m_game_id_elf_dol = game_id;
 }
 
 void SConfig::OnESTitleChanged()
@@ -638,7 +754,9 @@ struct SetGameMetadata
     constexpr char BACKSLASH = '\\';
     constexpr char FORWARDSLASH = '/';
     std::ranges::replace(executable_path, BACKSLASH, FORWARDSLASH);
-    config->SetRunningGameMetadata(SConfig::MakeGameID(PathToFileName(executable_path)));
+    const std::string made_game_id = SConfig::MakeGameID(PathToFileName(executable_path));
+    config->SetRunningGameMetadata(made_game_id);
+    config->SetElfDolID(made_game_id);
 
     Host_TitleChanged();
 
