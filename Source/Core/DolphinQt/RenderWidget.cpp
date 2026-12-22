@@ -3,6 +3,8 @@
 
 #include "DolphinQt/RenderWidget.h"
 
+#include <cmath>
+
 #include <QApplication>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -16,6 +18,10 @@
 #include <QScreen>
 #include <QTimer>
 #include <QWindow>
+
+#ifdef BAIJI_STEAMVR
+#include <qpa/qplatformnativeinterface.h>
+#endif
 
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
@@ -362,6 +368,26 @@ void RenderWidget::SetWaitingForMessageBox(bool waiting_for_message_box)
   }
 }
 
+static bool IsWayland()
+{
+  return QGuiApplication::platformName() == QStringLiteral("wayland");
+}
+
+void* RenderWidget::GetRenderHandle() const
+{
+#ifdef BAIJI_STEAMVR
+  // winId() is not a native handle on Wayland.
+  if (IsWayland())
+  {
+    QWindow* const handle = windowHandle();
+    return handle ? QGuiApplication::platformNativeInterface()->nativeResourceForWindow("surface",
+                                                                                        handle) :
+                    nullptr;
+  }
+#endif
+  return reinterpret_cast<void*>(winId());
+}
+
 bool RenderWidget::event(QEvent* event)
 {
 #ifdef ENABLE_VR
@@ -427,7 +453,7 @@ bool RenderWidget::event(QEvent* event)
     }
     break;
   case QEvent::WinIdChange:
-    emit HandleChanged(reinterpret_cast<void*>(winId()));
+    emit HandleChanged(GetRenderHandle());
     break;
   case QEvent::Show:
     // Don't do if "stay on top" changed (or was true)
@@ -504,7 +530,9 @@ bool RenderWidget::event(QEvent* event)
 
     QScreen* screen = window()->windowHandle()->screen();
 
-    const float dpr = screen->devicePixelRatio();
+    // With fractional scaling on Wayland only the window knows its scale; the screen's is rounded.
+    const float dpr = IsWayland() ? window()->windowHandle()->devicePixelRatio() :
+                                    screen->devicePixelRatio();
     int width = m_last_window_width;
     int height = m_last_window_height;
 
@@ -521,6 +549,8 @@ bool RenderWidget::event(QEvent* event)
       m_last_window_width = width;
       m_last_window_height = height;
       m_last_window_scale = dpr;
+      VideoCommon::Presenter::SetHostSurfaceSize(static_cast<int>(std::lround(width * dpr)),
+                                                 static_cast<int>(std::lround(height * dpr)));
       emit SizeChanged(width, height);
     }
     break;

@@ -9,11 +9,16 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
 
-// The Frame's Qt launcher uses XCB/Xwayland, but Vulkan's surface is created from the
+// Without a Wayland session Qt uses XCB, and Vulkan's surface is created from the
 // Xlib handles exposed by Qt. Keep this WSI available even when the cross-build omits
 // Dolphin's optional X11 input dependencies.
 #if defined(HAVE_X11) || (defined(BAIJI_STEAMVR) && __has_include(<X11/Xlib.h>))
 #define VK_USE_PLATFORM_XLIB_KHR
+#endif
+
+// Only opaque wl_display/wl_surface pointers are used, so no Wayland library is needed.
+#if defined(BAIJI_STEAMVR)
+#define VK_USE_PLATFORM_WAYLAND_KHR
 #endif
 
 #if defined(ANDROID)

@@ -3,6 +3,7 @@
 
 #include "VideoCommon/Present.h"
 
+#include <atomic>
 #include <cmath>
 
 #include "Common/ChunkFile.h"
@@ -704,6 +705,20 @@ void Presenter::ChangeSurface(void* new_surface_handle)
 #ifdef ENABLE_VR
   VR::SetRenderSurface(new_surface_handle);
 #endif
+}
+
+// Packed as width << 32 | height, so that both are always read together.
+static std::atomic<u64> s_host_surface_size{0};
+
+void Presenter::SetHostSurfaceSize(int width, int height)
+{
+  s_host_surface_size.store((u64{static_cast<u32>(width)} << 32) | static_cast<u32>(height));
+}
+
+std::pair<int, int> Presenter::GetHostSurfaceSize()
+{
+  const u64 size = s_host_surface_size.load();
+  return {static_cast<int>(size >> 32), static_cast<int>(size & 0xffffffff)};
 }
 
 void Presenter::ResizeSurface()

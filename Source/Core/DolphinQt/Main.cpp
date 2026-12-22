@@ -11,6 +11,7 @@
 
 #ifdef __linux__
 #include <cstdlib>
+#include <cstring>
 #endif
 
 #include <OptionParser.h>
@@ -177,6 +178,26 @@ int main(int argc, char* argv[])
 #if (QT_VERSION >= QT_VERSION_CHECK(6, 3, 0))
   setenv("QT_XCB_NO_XI2", "1", true);
 #endif
+#ifdef BAIJI_STEAMVR
+  // Native Wayland when the session offers it, else X11 (Qt tries the platforms in order). Only an
+  // advertised display counts: Qt would otherwise probe the "wayland-0" socket, which can belong to
+  // another session, such as the nested desktop while Baiji runs in gamescope. gamescope's own
+  // display has no wl_subcompositor, which the embedded game view needs, so X11 is used there. A
+  // platform the user chose is kept.
+  const auto is_set = [](const char* name) {
+    const char* const value = getenv(name);
+    return value != nullptr && value[0] != '\0';
+  };
+  if (!is_set("QT_QPA_PLATFORM"))
+  {
+    const bool is_gamescope = is_set("WAYLAND_DISPLAY") && is_set("GAMESCOPE_WAYLAND_DISPLAY") &&
+                              strcmp(getenv("WAYLAND_DISPLAY"),
+                                     getenv("GAMESCOPE_WAYLAND_DISPLAY")) == 0;
+    const bool has_wayland =
+        !is_gamescope && (is_set("WAYLAND_DISPLAY") || is_set("WAYLAND_SOCKET"));
+    setenv("QT_QPA_PLATFORM", has_wayland ? "wayland;xcb" : "xcb", true);
+  }
+#else
   // Dolphin currently doesn't work on Wayland (Only the UI does, games do not launch.) This makes
   // XCB the default and forces it on if the platform is specified to be wayland, to prevent this
   // from happening.
@@ -185,6 +206,7 @@ int main(int argc, char* argv[])
   const bool replace_qt_platform = current_qt_platform != nullptr &&
                                    Common::CaseInsensitiveContains(current_qt_platform, "wayland");
   setenv("QT_QPA_PLATFORM", "xcb", replace_qt_platform);
+#endif
 #endif
 
   QCoreApplication::setOrganizationName(QStringLiteral("BaijiSteamVR"));

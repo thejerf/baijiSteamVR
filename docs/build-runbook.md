@@ -94,9 +94,14 @@ ssh frame 'BAIJI_DISPLAY=:0 "$HOME/baiji/bin/baiji-vr"'
 ```
 
 The launcher preserves the Steam-provided `DISPLAY` (defaulting to `:2` for a direct
-nested-desktop launch), uses Qt's XCB platform plugin from Baiji's private library
+nested-desktop launch), uses the Qt platform plugins from Baiji's private library
 directory, selects `/opt/steamvr/steamxr_linuxarm64.json`, and writes launcher logs
 under `~/.local/share/baiji/Logs/`.
+
+Baiji opens as a native Wayland client when `WAYLAND_DISPLAY` is set, which is the case for
+programs started from the KDE desktop, and as an X11 client otherwise, which includes game
+mode and the SSH command above. For a Wayland launch over SSH, pass the desktop's
+`WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`. Set `QT_QPA_PLATFORM=xcb` to force X11.
 
 ## Steam Frame development access
 

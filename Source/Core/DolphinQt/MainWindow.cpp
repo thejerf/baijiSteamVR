@@ -206,7 +206,9 @@ static WindowSystemInfo GetWindowSystemInfo(QWindow* window)
   wsi.render_surface = wsi.render_window;
 #else
   QPlatformNativeInterface* pni = QGuiApplication::platformNativeInterface();
-  wsi.display_connection = pni->nativeResourceForWindow("display", window);
+  wsi.display_connection = wsi.type == WindowSystemType::Wayland ?
+                               pni->nativeResourceForIntegration("wl_display") :
+                               pni->nativeResourceForWindow("display", window);
   if (wsi.type == WindowSystemType::Wayland)
     wsi.render_window = window ? pni->nativeResourceForWindow("surface", window) : nullptr;
   else

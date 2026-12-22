@@ -39,6 +39,13 @@
   to StereoScreen. The panel anchor is only captured on the video thread
   (`RefreshFlatScreenAnchor`, called from `LocateViews`), because `GetFlatScreenPose` also runs
   on the Vulkan submit worker. OpenXR actions are polled on upstream's input thread.
+- Window system: Baiji uses native Wayland when `WAYLAND_DISPLAY` is set (KDE desktop mode) and
+  X11 otherwise; the choice is made in `DolphinQt/Main.cpp`, and `QT_QPA_PLATFORM` overrides it.
+  Game mode stays on X11: gamescope sets no `WAYLAND_DISPLAY`, and its `gamescope-0` display has
+  no `wl_subcompositor`, which the embedded game view needs (checked 2026-12-22). A Wayland
+  surface has no size of its own, so `RenderWidget` passes it on through
+  `Presenter::SetHostSurfaceSize`. The XInput2 keyboard/mouse device exists only on X11; evdev
+  covers Wayland. `compile-cross-sdk.sh` stages both Qt platform plugins.
 - The Frame controller profile (`/interaction_profiles/valve/frame_controller_valve`) must be
   suggested once: a second suggestion replaces the first. Baiji's block is kept and upstream's
   removed; the Frame's X/Y/bumper/View also feed upstream's `button_4`/`button_3`/

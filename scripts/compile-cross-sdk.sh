@@ -264,6 +264,9 @@ fi
     PLUGIN_ROOT=\"/work/stage\$INSTALL_PREFIX/lib/baiji/plugins\"
     for plugin in \
       /sysroot/lib/plugins/platforms/libqxcb.so \
+      /sysroot/lib/plugins/platforms/libqwayland.so \
+      /sysroot/lib/plugins/wayland-shell-integration/libxdg-shell.so \
+      /sysroot/lib/plugins/wayland-decoration-client/libbradient.so \
       /sysroot/lib/plugins/xcbglintegrations/libqxcb-egl-integration.so \
       /sysroot/lib/plugins/xcbglintegrations/libqxcb-glx-integration.so \
       /sysroot/lib/plugins/imageformats/libqsvg.so; do
@@ -274,6 +277,9 @@ fi
       fi
     done
     test -f \"\$PLUGIN_ROOT/platforms/libqxcb.so\"
+    test -f \"\$PLUGIN_ROOT/platforms/libqwayland.so\"
+    test -f \"\$PLUGIN_ROOT/wayland-shell-integration/libxdg-shell.so\"
+    test -f \"\$PLUGIN_ROOT/wayland-decoration-client/libbradient.so\"
 
     DEPLOY_ROOT=\"/work/stage\$INSTALL_PREFIX\"
     DEST=\"\$DEPLOY_ROOT/lib/baiji\" /work/project/scripts/collect-deps.sh \
@@ -281,6 +287,9 @@ fi
       \"\$DEPLOY_ROOT/bin/baiji-nogui\" \
       \"\$DEPLOY_ROOT/bin/baiji-tool\" \
       \"\$PLUGIN_ROOT/platforms/libqxcb.so\" \
+      \"\$PLUGIN_ROOT/platforms/libqwayland.so\" \
+      \"\$PLUGIN_ROOT/wayland-shell-integration/libxdg-shell.so\" \
+      \"\$PLUGIN_ROOT/wayland-decoration-client/libbradient.so\" \
       \"\$PLUGIN_ROOT/xcbglintegrations/libqxcb-egl-integration.so\" \
       \"\$PLUGIN_ROOT/xcbglintegrations/libqxcb-glx-integration.so\" \
       \"\$PLUGIN_ROOT/imageformats/libqsvg.so\"

@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string_view>
 #include <tuple>
+#include <utility>
 
 class AbstractTexture;
 struct SurfaceInfo;
@@ -111,6 +112,11 @@ public:
   // This is called when the surface is resized (WX) or the window changes (Android).
   void ChangeSurface(void* new_surface_handle);
   void ResizeSurface();
+  // Size in pixels of the host window's render surface, for window systems whose surfaces do not
+  // know it (Wayland). Set by the frontend from any thread, also before a game starts; {0, 0} if
+  // never set.
+  static void SetHostSurfaceSize(int width, int height);
+  static std::pair<int, int> GetHostSurfaceSize();
   bool SurfaceResizedTestAndClear() { return m_surface_resized.TestAndClear(); }
   bool SurfaceChangedTestAndClear() { return m_surface_changed.TestAndClear(); }
   void* GetNewSurfaceHandle();

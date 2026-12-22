@@ -34,6 +34,7 @@ signals:
 
 private:
   void HandleCursorTimer();
+  void* GetRenderHandle() const;
   void OnHandleChanged(void* handle);
   void OnHideCursorChanged();
   void OnNeverHideCursorChanged();
