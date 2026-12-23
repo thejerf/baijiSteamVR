@@ -4,6 +4,7 @@
 #include "DolphinQt/Config/ElementsGroupOverrideWidget.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string_view>
 
 #include <QCursor>
@@ -114,19 +115,23 @@ void ElementsGroupOverrideWidget::UpdateList()
   for (size_t i = 0; i < m_overrides.size(); ++i)
   {
     const auto& entry = m_overrides[i];
-    QString label = QStringLiteral("%1  (%2)")
-                        .arg(QString::fromStdString(entry.name))
-                        .arg(QString::fromLatin1(entry.handling == ShaderHunter::HandlingType::Screen       ? "screen" :
-                                                 entry.handling == ShaderHunter::HandlingType::ScreenPane   ? "screen_pane" :
-                                                 entry.handling == ShaderHunter::HandlingType::Fullscreen   ? "fullscreen" :
-                                                 entry.handling == ShaderHunter::HandlingType::FullscreenMono ? "fullscreen_mono" :
-                                                 entry.handling == ShaderHunter::HandlingType::HeadLocked   ? "headlocked" :
-                                                 entry.handling == ShaderHunter::HandlingType::Flag         ? "flag" :
-                                                 entry.handling == ShaderHunter::HandlingType::UnitsPerMeter ? "units_per_meter" :
-                                                 entry.handling == ShaderHunter::HandlingType::Passthrough ? "passthrough" :
-                                                 entry.handling == ShaderHunter::HandlingType::CameraAnchor ? "camera_anchor" :
-                                                 entry.handling == ShaderHunter::HandlingType::ControllerAnchor ? "controller_anchor" :
-                                                                                                             "skip"));
+    QString label =
+        QStringLiteral("%1  (%2)")
+            .arg(QString::fromStdString(entry.name))
+            .arg(QString::fromLatin1(
+                entry.handling == ShaderHunter::HandlingType::Screen         ? "screen" :
+                entry.handling == ShaderHunter::HandlingType::ScreenPane     ? "screen_pane" :
+                entry.handling == ShaderHunter::HandlingType::Scene          ? "scene" :
+                entry.handling == ShaderHunter::HandlingType::Fullscreen     ? "fullscreen" :
+                entry.handling == ShaderHunter::HandlingType::FullscreenMono ? "fullscreen_mono" :
+                entry.handling == ShaderHunter::HandlingType::HeadLocked     ? "headlocked" :
+                entry.handling == ShaderHunter::HandlingType::Flag           ? "flag" :
+                entry.handling == ShaderHunter::HandlingType::UnitsPerMeter  ? "units_per_meter" :
+                entry.handling == ShaderHunter::HandlingType::Passthrough    ? "passthrough" :
+                entry.handling == ShaderHunter::HandlingType::CameraAnchor   ? "camera_anchor" :
+                entry.handling == ShaderHunter::HandlingType::ControllerAnchor ?
+                                                                             "controller_anchor" :
+                                                                             "skip"));
     if (entry.handling == ShaderHunter::HandlingType::ScreenPane)
     {
       label += entry.screen_pane_depth == ElementsGroupManager::ScreenPaneDepthMode::VR ?
@@ -134,6 +139,16 @@ void ElementsGroupOverrideWidget::UpdateList()
                entry.screen_pane_depth == ElementsGroupManager::ScreenPaneDepthMode::Flat ?
                    QStringLiteral(" depth:flat") :
                    QStringLiteral(" depth:game");
+      if (entry.screen_pane_depth != ElementsGroupManager::ScreenPaneDepthMode::Flat)
+      {
+        if (entry.screen_pane_reference_depth > 0.0f)
+          label += QStringLiteral(" ref:%1").arg(entry.screen_pane_reference_depth, 0, 'g', 4);
+        if (entry.screen_pane_depth_strength < 1.0f)
+        {
+          label += QStringLiteral(" strength:%1%")
+                       .arg(std::lround(entry.screen_pane_depth_strength * 100.0f));
+        }
+      }
     }
     if (entry.match_kind == ElementsGroupManager::MatchKind::ProfileLayer)
     {
@@ -343,6 +358,14 @@ void ElementsGroupOverrideWidget::OnRemoveClicked()
 
 void ElementsGroupOverrideWidget::OnRefreshClicked()
 {
+  LoadOverrides();
+}
+
+void ElementsGroupOverrideWidget::showEvent(QShowEvent* event)
+{
+  QWidget::showEvent(event);
+  // The VR Config editor writes the same file: show what it holds now, or the next change here
+  // would save the old list over the codes pasted there.
   LoadOverrides();
 }
 

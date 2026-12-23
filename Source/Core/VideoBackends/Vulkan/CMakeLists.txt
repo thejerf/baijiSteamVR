@@ -4,6 +4,7 @@ add_library(videovulkan
   Constants.h
   ObjectCache.cpp
   ObjectCache.h
+  SamplerDescriptorSetCache.h
   ShaderCompiler.cpp
   ShaderCompiler.h
   StagingBuffer.cpp
@@ -12,6 +13,8 @@ add_library(videovulkan
   StateTracker.h
   VKBoundingBox.cpp
   VKBoundingBox.h
+  VKEFBFoveation.cpp
+  VKEFBFoveation.h
   VKMain.cpp
   VKPerfQuery.cpp
   VKPerfQuery.h
@@ -19,6 +22,11 @@ add_library(videovulkan
   VKPipeline.h
   VKGfx.cpp
   VKGfx.h
+  VKRecordingQueue.h
+  VKRecordingWorker.cpp
+  VKRecordingWorker.h
+  VKRenderDocCapture.cpp
+  VKRenderDocCapture.h
   VKShader.cpp
   VKShader.h
   VKStreamBuffer.cpp

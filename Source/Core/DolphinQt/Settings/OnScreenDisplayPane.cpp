@@ -105,11 +105,14 @@ void OnScreenDisplayPane::CreateLayout()
       new ConfigBool(tr("Show Shader Flags"), Config::GFX_OVERLAY_SHADER_FLAGS);
   m_show_shader_hunting =
       new ConfigBool(tr("Shader Hunting"), Config::GFX_OVERLAY_SHADER_HUNTING);
+  m_show_internal_resolution =
+      new ConfigBool(tr("Show XFB Resolution"), Config::GFX_SHOW_INTERNAL_RESOLUTION);
 
   debug_layout->addWidget(m_show_statistics, 0, 0);
   debug_layout->addWidget(m_show_proj_statistics, 0, 1);
   debug_layout->addWidget(m_show_shader_flags, 1, 0);
   debug_layout->addWidget(m_show_shader_hunting, 1, 1);
+  debug_layout->addWidget(m_show_internal_resolution, 2, 0);
 
   // Stack GroupBoxes
   auto* main_layout = new QVBoxLayout;
@@ -231,6 +234,10 @@ void OnScreenDisplayPane::AddDescriptions()
       QT_TR_NOOP("Shows Shader Hunting status in the top-left corner, including the selected "
                  "shader hash, draw-call filter state, and selected texture hashes."
                  "<br><br><dolphin_emphasis>If unsure, leave this unchecked.</dolphin_emphasis>");
+  static const char TR_SHOW_INTERNAL_RESOLUTION_DESCRIPTION[] =
+      QT_TR_NOOP("Shows the size of the emulated external frame buffer (XFB) in pixels, as a "
+                 "product of width and height.<br><br><dolphin_emphasis>If unsure, leave this "
+                 "unchecked.</dolphin_emphasis>");
 
   m_enable_osd->SetDescription(tr(TR_ENABLE_OSD_DESCRIPTION));
   m_font_size->SetDescription(tr(TR_OSD_FONT_SIZE_DESCRIPTION));
@@ -258,4 +265,5 @@ void OnScreenDisplayPane::AddDescriptions()
   m_show_proj_statistics->SetDescription(tr(TR_SHOW_PROJ_STATS_DESCRIPTION));
   m_show_shader_flags->SetDescription(tr(TR_SHOW_SHADER_FLAGS_DESCRIPTION));
   m_show_shader_hunting->SetDescription(tr(TR_SHOW_SHADER_HUNTING_DESCRIPTION));
+  m_show_internal_resolution->SetDescription(tr(TR_SHOW_INTERNAL_RESOLUTION_DESCRIPTION));
 }

@@ -24,9 +24,22 @@
 #include <jni.h>
 #endif
 
+// On Linux the GLX and Vulkan Xlib headers, included before this one, #define None (X.h), which
+// MenuRequest below uses as a name, as BPMemory.h undoes it.
+#ifdef None
+#undef None
+#endif
+
+#include "Common/CommonTypes.h"
+#include "Common/MathUtil.h"
 #include "Common/Matrix.h"
 #include "Common/VR/OpenXRInputState.h"
 #include "VideoCommon/AbstractFramebuffer.h"
+#include "VideoCommon/VR/CameraAnchorMath.h"
+#include "VideoCommon/VR/TrackedViews.h"
+#include "VideoCommon/VR/VRPanelMath.h"
+
+enum class OpenXRTrackingMode : int;
 
 // OpenXRManager owns the XrInstance, XrSystemId, XrSession, and reference XrSpace.
 // It handles the OpenXR session state machine and per-frame timing.
@@ -37,11 +50,12 @@
 
 namespace VR
 {
-// Per-eye pose and field-of-view returned by xrLocateViews.
-struct XREyeView
+// One eye's swapchain image as the flat panel quad samples it (the whole image).
+struct FlatQuadSource
 {
-  XrPosef pose;
-  XrFovf fov;
+  XrSwapchain swapchain = XR_NULL_HANDLE;
+  uint32_t width = 0;
+  uint32_t height = 0;
 };
 
 // Abstract interface for backend-specific per-eye swapchain management.
@@ -75,29 +89,73 @@ public:
   // keeps the legacy inline frame flow.
   virtual bool SupportsDetachedFrameLoop() const { return true; }
 
-  // ---- Flat mono panel path (StereoMode::Off + vr_flat_screen) ----
-  // The game is rendered mono and shown on a world-locked quad in the VR scene. The default
-  // implementations reuse per-eye swapchain #0, so a backend only needs to expose that image's
-  // raw XrSwapchain handle via GetFlatSwapchain() to opt in.
-  virtual XrSwapchain GetFlatSwapchain() const { return XR_NULL_HANDLE; }
-  virtual bool SupportsFlatScreen() const { return GetFlatSwapchain() != XR_NULL_HANDLE; }
-  // Acquire the swapchain image the mono game frame is blit into.
-  virtual AbstractFramebuffer* AcquireFlatFramebuffer() { return AcquireEyeFramebuffer(0); }
-  virtual void ReleaseFlatTexture() { ReleaseEyeTexture(0); }
-  // Build the XrCompositionLayerQuad from the flat swapchain and submit via xrEndFrame.
+  // ---- Flat panel path (vr_flat_screen) ----
+  // The game is shown on a world-locked quad in the VR scene: one quad seen by both eyes, or,
+  // when Dolphin's own stereoscopy renders two layers, one quad per eye. The panel reuses the
+  // per-eye swapchains (the layered one is made for StereoMode::OpenXR only), so a backend opts in
+  // by exposing each eye's raw XrSwapchain handle and size through GetFlatQuadSource().
+  virtual FlatQuadSource GetFlatQuadSource(uint32_t eye) const { return {}; }
+  virtual bool SupportsFlatScreen() const
+  {
+    return GetFlatQuadSource(0).swapchain != XR_NULL_HANDLE;
+  }
+  // Acquire the swapchain image one eye's picture of the panel is blit into.
+  virtual AbstractFramebuffer* AcquireFlatFramebuffer(uint32_t eye)
+  {
+    return AcquireEyeFramebuffer(eye);
+  }
+  virtual void ReleaseFlatTexture(uint32_t eye) { ReleaseEyeTexture(eye); }
+  // Build the panel quads and submit them via xrEndFrame. stereo: both eye images were
+  // rendered (a left and a right quad); otherwise only eye 0's (one quad for both eyes).
   // Defined in OpenXRManager.cpp; delegates the quad math to OpenXRManager::SubmitFlatQuadFrame.
-  virtual bool SubmitFlatFrame();
+  virtual bool SubmitFlatFrame(bool stereo);
 
-  // ---- Stereoscopic virtual screen path (StereoMode::SBS + vr_stereo_screen) ----
+  // ---- In-game VR menu panel (VR::VRMenu) ----
+  // One extra non-foveated color swapchain the menu is drawn into and composited as a quad
+  // layer. Same format and view handling as the eye swapchains, so the UI's gamma-encoded
+  // colors reach the compositor exactly like the game image. Created on first use and kept
+  // until the swapchains are torn down.
+  virtual bool CreateMenuSwapchain(uint32_t width, uint32_t height) { return false; }
+  virtual XrSwapchain GetMenuSwapchain() const { return XR_NULL_HANDLE; }
+  // Acquire the next menu image (pair with ReleaseMenuTexture after drawing into it).
+  virtual AbstractFramebuffer* AcquireMenuFramebuffer() { return nullptr; }
+  // Submit the menu draws and release the image to the runtime. Returns true once the
+  // runtime has a fully rendered image it may composite.
+  virtual bool ReleaseMenuTexture() { return false; }
+
+  // ---- Video recording (VR::VideoRecorder), video thread only ----
+  // Presents a copy of part of the left eye into an encoder's input surface (an ANativeWindow on
+  // Android) every frame, without a CPU readback.
+  virtual bool SupportsVideoCapture() const { return false; }
+  virtual bool StartVideoCapture(void* native_window, uint32_t width, uint32_t height)
+  {
+    return false;
+  }
+  // Scales src_rect of layer 0 of the eye texture into the encoder surface. The eye image must
+  // still be acquired from the runtime (call before releasing it); a frame the encoder has no
+  // free image for is skipped. Returns false once the surface failed.
+  virtual bool CaptureVideoFrame(AbstractTexture* eye_texture,
+                                 const MathUtil::Rectangle<int>& src_rect)
+  {
+    return false;
+  }
+  // Waits until the GPU is done with the encoder surface and destroys it.
+  virtual void StopVideoCapture() {}
+
+  // ---- Live eye resolution change (OpenXRManager::ChangeEyeResolutionScale) ----
+  // Replaces the eye swapchains with new ones at the current GetViewConfigViews() size. The old
+  // ones are retired, not destroyed: frames already handed to the compositor, and pacing-thread
+  // re-submits until the next publish, still reference them. Nothing may be acquired. On
+  // failure the old swapchains stay in use.
+  virtual bool RecreateEyeSwapchains(u64 retiring_generation) { return false; }
+  // Destroys the retired swapchains the compositor and the GPU are done with; all of them with
+  // `force` (after the session stopped).
+  virtual void CollectRetiredSwapchains(bool force) {}
+
+  // ---- Stereoscopic virtual screen path (StereoMode::SideBySide + vr_stereo_screen) ----
   // The game is rendered with classic SBS stereoscopy; layer 0 is left eye and layer 1 is right
   // eye. The default implementations reuse the per-eye swapchains and submit two quad layers
   // with LEFT/RIGHT eye visibility at the virtual-screen pose.
-  virtual XrSwapchain GetEyeSwapchainHandle(uint32_t eye) const { return XR_NULL_HANDLE; }
-  virtual bool SupportsStereoFlatScreen() const
-  {
-    return GetEyeSwapchainHandle(0) != XR_NULL_HANDLE &&
-           GetEyeSwapchainHandle(1) != XR_NULL_HANDLE;
-  }
   virtual bool SubmitStereoFlatFrame();
 
   // Vulkan-backed OpenXR calls can touch the VkQueue bound to the XrSession. Backends that need
@@ -120,6 +178,13 @@ public:
   // Pixel dimensions of the eye render targets (typically HMD recommended resolution).
   virtual uint32_t GetEyeWidth() const = 0;
   virtual uint32_t GetEyeHeight() const = 0;
+
+protected:
+  // xrAcquireSwapchainImage + xrWaitSwapchainImage for a swapchain that is not part of the eye
+  // set (the menu panel), with the backend's queue lock around the runtime calls that need it.
+  // The image is released again if the wait fails.
+  bool AcquireExtraSwapchainImage(XrSwapchain swapchain, uint32_t* out_index, const char* what);
+  bool ReleaseExtraSwapchainImage(XrSwapchain swapchain, const char* what);
 };
 
 enum class OpenXRStopConfirmationResult : uint8_t
@@ -217,10 +282,12 @@ public:
 
   // xrEndFrame — submits the completed layer stack to the compositor.
   bool EndFrame(const std::vector<XrCompositionLayerBaseHeader*>& layers);
+  // `content_generation`: swapchain generation the layers were rendered into (default: current).
   bool EndFrameDetached(XrTime display_time, XrEnvironmentBlendMode environment_blend_mode,
                         bool should_render,
                         const std::vector<XrCompositionLayerBaseHeader*>& layers,
-                        bool lock_graphics_queue = true);
+                        bool lock_graphics_queue = true,
+                        std::optional<u64> content_generation = std::nullopt);
 
   bool BeginStopConfirmation(std::string_view text);
   void EndStopConfirmation();
@@ -255,10 +322,15 @@ public:
   // until StopFrameThread().
   void PublishFrame(const std::array<XrCompositionLayerProjectionView, 2>& views,
                     XrCompositionLayerFlags layer_flags);
-  // Flat mono panel variant: a fully built world-locked quad layer.
-  void PublishQuadFrame(const XrCompositionLayerQuad& quad);
-  // Stereoscopic virtual screen variant: two world-locked quad layers, one per eye.
-  void PublishStereoQuadFrame(const std::array<XrCompositionLayerQuad, 2>& quads);
+  // Flat panel variant: fully built world-locked quad layers (1 for both eyes, or 2 per-eye).
+  void PublishQuadFrame(const std::array<XrCompositionLayerQuad, 2>& quads, uint32_t quad_count);
+
+  // Video thread: whether this Present() skips the window present and sends the frame to the
+  // headset only (Android direct-to-HMD). Latched by the Presenter so the backend's XR submit,
+  // which then has to advance the frame resources in place of PresentBackbuffer, sees the same
+  // decision.
+  void SetDirectPresentActive(bool active) { m_direct_present_active = active; }
+  bool IsDirectPresentActive() const { return m_direct_present_active; }
 
   // Brackets the video thread's release-swapchain-images → publish-poses sequence.
   // Releasing an eye image flips the compositor's front image immediately, but the
@@ -304,26 +376,155 @@ public:
   // Applied on the OpenXR render thread during LocateViews.
   void RequestRecenter();
 
+  // Agent server: a synthetic head rotation in degrees (positive yaw turns right, positive pitch
+  // looks up), as if the user turned their head. It applies to the game camera only (the eye
+  // projection rows and the head-cone CPU cull), not to the pose submitted to the runtime, the
+  // virtual screen or head-locked content. Any thread; used from the next rendered frame.
+  void SetAgentLookOffset(float yaw_deg, float pitch_deg, float roll_deg);
+  std::array<float, 3> GetAgentLookOffset() const;
+
+  // The game camera's pitch from VR::CameraPitch's source (a VR patch that lets the game tilt its
+  // camera), read when a frame starts drawing: the eye rigs remove it, so the world
+  // stays where the head looks, while the virtual screen and the Wii pointer, which live in game
+  // view space, turn with the game camera. Radians, + up; 0 without a source. Video thread.
+  void LatchGameCameraPitch();
+  float GetGameCameraPitch() const;
+
+  // Agent server: a head or a hand that replaces the tracked one, to test without wearing the
+  // headset. The head replaces the located views, so the game is rendered from it, the frame is
+  // submitted with it (in the headset the view stays where the agent looks) and VR patches read
+  // it. A hand replaces its controller's aim, grip and pointer poses (still and connected), held
+  // relative to the head, so the Wii pointer, the motion and the patches follow it. Angles in
+  // degrees, applied yaw then pitch then roll (positive yaw turns right, positive pitch looks up);
+  // the head's position in meters from the home position (+X right, +Y up, +Z back), a hand's in
+  // the head's axes. Any thread; used from the next located pose.
+  enum class AgentPoseTarget
+  {
+    Head,
+    LeftHand,
+    RightHand,
+  };
+  struct AgentPose
+  {
+    float yaw_deg = 0.0f;
+    float pitch_deg = 0.0f;
+    float roll_deg = 0.0f;
+    std::array<float, 3> position{};
+  };
+  void SetAgentPose(AgentPoseTarget target, std::optional<AgentPose> pose);
+  std::optional<AgentPose> GetAgentPose(AgentPoseTarget target) const;
+
+  // Agent server: a controller's thumbstick, triggers and buttons, in place of the real ones (the
+  // pose stays the tracked one or SetAgentPose's). The controller reads as connected, and
+  // everything that reads the VR controllers follows: VR patches, the user's bindings of the
+  // "OpenXR Controller" device, and DolphinXR's VR menu (a left thumbstick click opens it). Any
+  // thread; used from the next input poll.
+  struct AgentControls
+  {
+    float thumbstick_x = 0.0f;
+    float thumbstick_y = 0.0f;
+    float trigger = 0.0f;
+    float squeeze = 0.0f;
+    bool primary = false;
+    bool secondary = false;
+    bool button_3 = false;
+    bool button_4 = false;
+    bool menu = false;
+    bool shoulder = false;
+    bool thumbstick = false;
+  };
+  void SetAgentControls(size_t hand, std::optional<AgentControls> controls);
+  std::optional<AgentControls> GetAgentControls(size_t hand) const;
+
   // ---- Flat mono panel (vr_flat_screen) ----
 
   // Aspect ratio (width / height) of the flat game panel. Set by the presenter each frame
-  // before SubmitFlatFrame so the quad's world size matches the game's output.
-  void SetFlatScreenAspect(float aspect)
+  // before SubmitFlatFrame so the quad's world size matches the game's output. The input thread
+  // reads it to map the controller ray onto the panel.
+  void SetFlatScreenAspect(float aspect);
+
+  // Build the world-locked panel quad(s) from already-rendered swapchain images and submit them
+  // via EndFrame(). Without a right image, one quad shows the left image to both eyes; with
+  // one, the left and right quads share the pose and size and each is seen by its own eye.
+  // Distance/size come from vr_screen_distance/vr_screen_size; the pose is captured on first use
+  // and recomputed on recenter. Backends call this from SubmitFlatFrame(); passthrough layers
+  // are prepended centrally in EndFrameDetached.
+  bool SubmitFlatQuadFrame(const FlatQuadSource& left, const std::optional<FlatQuadSource>& right);
+
+  // ---- In-game VR menu (VR::VRMenu) ----
+  // The input thread decides when the menu is open (UpdateMenuGate, published in the input
+  // snapshot), the video thread draws the panel into the backend's menu swapchain at present
+  // time, and EndFrameDetached composites it on top of every submitted frame, including the
+  // pacing thread's re-submits.
+  struct MenuLayerDesc
   {
-    m_flat_screen_aspect.store(aspect, std::memory_order_relaxed);
+    XrPosef pose{{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f}};
+    XrExtent2Df size{};
+    XrSwapchain swapchain = XR_NULL_HANDLE;
+    XrExtent2Di image_size{};
+    // The grab bar under the panel (VR::PanelHandle).
+    std::optional<XrCompositionLayerQuad> handle;
+    // The controllers' laser beams (VR::Laser), composited over the panel.
+    std::array<XrCompositionLayerQuad, 2> beams{};
+    uint32_t beam_count = 0;
+  };
+  // Video thread, once a panel image was released: show it at this placement. Ignored when the
+  // menu closed or reopened since `open_serial` was read from the input snapshot.
+  void SetMenuLayer(const MenuLayerDesc& layer, uint32_t open_serial);
+  // Removes the panel from the submitted frames. Any thread.
+  void HideMenuLayer();
+  // Open or close the menu from the UI (Close button) or debug hooks. Any thread; applied by
+  // the input thread like a button press.
+  void RequestMenuOpen(bool open);
+  // Video thread, every present. The panel is drawn at present time, so the menu only opens
+  // while presents keep coming (not while paused or stuck loading).
+  void NotifyMenuPresent();
+  // While the menu captures a controller input to bind (see OpenXRMenuInput::binding_capture),
+  // its toggle, close and select buttons are ignored so any button can be bound. Any thread.
+  void SetMenuBindingCapture(bool active)
+  {
+    m_menu_binding_capture.store(active, std::memory_order_release);
   }
+  // Increments whenever a recenter is applied. Video thread only, like LocateViews.
+  u64 GetRecenterGeneration() const { return m_recenter_generation; }
+  // Debug hook (Android adb): a pointer on the menu panel (u, v in 0..1 from the top left) the
+  // menu uses for a few seconds while no controller points at it; `click` presses there once.
+  struct MenuDebugPointer
+  {
+    bool active = false;
+    float u = 0.0f;
+    float v = 0.0f;
+    bool click = false;
+  };
+  void InjectMenuDebugPointer(float u, float v, bool click);
+  // Video thread: the current debug pointer; consumes its click.
+  MenuDebugPointer TakeMenuDebugPointer();
 
-  // Build a world-locked XrCompositionLayerQuad from an already-rendered mono swapchain image
-  // and submit it via EndFrame(). Distance/size come from vr_screen_distance/vr_screen_size;
-  // pose is captured on first use and recomputed on recenter. Backends call this from
-  // SubmitFlatFrame(); passthrough layers are prepended centrally in EndFrameDetached.
-  bool SubmitFlatQuadFrame(XrSwapchain swapchain, uint32_t width, uint32_t height);
+  // ---- Live eye resolution (GFX_VR_RESOLUTION_SCALE) ----
+  // Video thread, at a present that will publish a frame: rebuilds the eye swapchains at the
+  // given scale, with the pacing thread parked meanwhile. Returns false and keeps the old
+  // swapchains (and scale) on failure.
+  bool ChangeEyeResolutionScale(float scale);
+  // Generation of the eye swapchains; increments with every recreation.
+  u64 GetSwapchainGeneration() const { return m_swapchain_generation.load(); }
+  // True once frames rendered into newer swapchains were submitted for long enough that the
+  // compositor can no longer reference swapchains of `generation`.
+  bool IsSwapchainGenerationRetired(u64 generation) const;
 
-  // Build two world-locked XrCompositionLayerQuad layers (one per eye) from already-rendered
-  // eye swapchain images and submit them via EndFrame(). Backends call this from
-  // SubmitStereoFlatFrame(); passthrough layers are prepended centrally in EndFrameDetached.
-  bool SubmitStereoQuadFrame(std::array<XrSwapchain, 2> swapchains, uint32_t width,
-                             uint32_t height);
+  // ---- Live switch between VR stereo and the flat screen (GFX_VR_FLAT_SCREEN) ----
+  // Video thread, at a present: when the eye swapchains were made for the other mode (VR stereo
+  // uses layered and foveated images), rebuilds them like a resolution change. Switching to the
+  // flat screen places the panel in front of the head again. Returns false and keeps the old
+  // swapchains on failure (the caller retries at a later present).
+  bool UpdateSwapchainMode(bool flat_screen);
+  // Video thread: the flat panel images of the current swapchain generation were rendered, so
+  // the panel quads may reference them.
+  void NoteFlatImagesRendered() { m_flat_rendered_generation = m_swapchain_generation.load(); }
+  // Drops the flat panel's anchor: GetFlatScreenPose places the panel in front of the head again
+  // at its next use (a recenter, a switch to the flat screen, a mono stretch in VR stereo).
+  void ResetFlatScreenAnchor();
+  // Video thread: places the panel in front of the current head pose right away.
+  void ReanchorFlatScreen();
 
   // ---- Accessors ----
 
@@ -342,7 +543,22 @@ public:
   {
     return m_estimated_display_period_ms.load(std::memory_order_acquire);
   }
-  float GetStartupDisplayRefreshRateHz() const { return m_startup_display_refresh_rate_hz; }
+  // The runtime's and the headset's names (empty before the instance and the system exist), and
+  // the eye images' size the session renders (0 before it), for the issue reports. Set once per
+  // instance; read from any thread.
+  const std::string& GetRuntimeName() const { return m_runtime_name; }
+  const std::string& GetSystemName() const { return m_system_name; }
+  std::array<u32, 2> GetEyeImageSize() const
+  {
+    return {m_view_config_views[0].recommendedImageRectWidth,
+            m_view_config_views[0].recommendedImageRectHeight};
+  }
+  // The headset's refresh rate when the session started; 0 until the runtime reports it. Any
+  // thread (the VBI override and the VR patches read it on the CPU thread).
+  float GetStartupDisplayRefreshRateHz() const
+  {
+    return m_startup_display_refresh_rate_hz.load(std::memory_order_acquire);
+  }
   // HMD's native display period from XrFrameState (e.g. 11.11ms for 90Hz)
   double GetNativeDisplayPeriodMs() const
   {
@@ -352,6 +568,21 @@ public:
   }
   bool IsSessionRunning() const { return m_session_running.load(std::memory_order_acquire); }
   bool IsSessionFocused() const { return m_session_focused.load(std::memory_order_acquire); }
+
+  // A session the runtime ended without Dolphin asking: the headset goes dark and the game goes on
+  // without VR, in the desktop window (SetVRStopped). Told once (log and on screen) and kept until
+  // the session is destroyed.
+  enum class SessionEnd : u8
+  {
+    None,
+    Exited,       // XR_SESSION_STATE_EXITING: the runtime closed the app (its dashboard, its exit).
+    Lost,         // XR_SESSION_STATE_LOSS_PENDING: the headset was lost.
+    RuntimeLost,  // XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: the runtime is going away.
+  };
+  SessionEnd GetSessionEnd() const { return m_session_end.load(std::memory_order_acquire); }
+  // What happened, as a clause ("the headset was lost"); empty for SessionEnd::None.
+  static std::string_view DescribeSessionEnd(SessionEnd end);
+
   bool ShouldRender() const { return m_should_render_snapshot.load(std::memory_order_acquire); }
 
   const std::array<XREyeView, 2>& GetEyeViews() const { return m_eye_views; }
@@ -375,12 +606,103 @@ public:
   void SelectPresentPoseForXFB(uint32_t xfb_addr);
   const std::array<XREyeView, 2>& GetPresentEyeViews() const
   {
+    if (m_replay_submit_views)
+      return *m_replay_submit_views;
     return m_present_eye_views_valid ? m_present_eye_views : m_submitted_eye_views;
   }
+
+  // ---- VR frame interpolation (VR::FrameInterpolation) ----
+  // A sealed game frame is drawn again for each headset frame, from a newer head pose. The eye
+  // rows' inputs other than the head pose are the ones the frame's draws used, taken when the
+  // frame is sealed (video thread, before the frame end commits the next Camera Anchor).
+  struct RigSnapshot
+  {
+    XrVector3f home_position{};
+    float camera_pitch = 0.0f;
+    bool anchor_rotation_active = false;
+    std::array<float, 9> anchor_rotation{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    std::array<float, 3> anchor_position{};
+  };
+  RigSnapshot CaptureRigSnapshot() const;
+  // What maps an aim pose into the camera rig and the game view as the eyes are rendered
+  // (MapAimPoseToGameView): the eyes' centre located and with the tracking mode, the rig and the
+  // settings the chain reads. The input thread maps the controllers from the copy the video thread
+  // publishes (PublishAimMapping): the live pose state is the video thread's, and the input
+  // thread read it while it changed (and could set the home position itself).
+  struct AimMapping
+  {
+    // Published since the session's first located views.
+    bool valid = false;
+    XrVector3f raw_center{};
+    XrVector3f adjusted_center{};
+    RigSnapshot rig;
+    float units_per_meter = 0.0f;
+    bool flat_screen = false;
+    bool tracking_none = false;
+    // Camera Height and Camera Forward in meters, Lean Back Angle in radians: 0 when off.
+    float camera_height = 0.0f;
+    float camera_forward = 0.0f;
+    float lean_back = 0.0f;
+    float screen_distance = 0.0f;
+    float screen_size = 0.0f;
+  };
+  // Video thread.
+  AimMapping CaptureAimMapping() const;
+  void PublishAimMapping();
+  AimMapping GetPublishedAimMapping() const;
+  mutable std::mutex m_aim_mapping_mutex;
+  AimMapping m_published_aim_mapping;  // Guarded by m_aim_mapping_mutex.
+  // Views of a replay from raw views the pacing thread located: the agent's head pose applied,
+  // then the tracking mode (rendered) and the views submitted with the image (the raw ones in
+  // tracking mode None, as RecordRenderedEyeViews). Video thread.
+  struct ReplayViews
+  {
+    std::array<XREyeView, 2> rendered{};
+    std::array<XREyeView, 2> submitted{};
+  };
+  ReplayViews PrepareReplayViews(const std::array<XREyeView, 2>& raw) const;
+  // GetEyeProjectionRows (apply_game_camera) or GetTrackedEyeProjectionRows for given rendered
+  // views and rig snapshot, without touching the live pose state. Free Look is not applied.
+  void GetReplayEyeProjectionRows(const std::array<XREyeView, 2>& rendered, const RigSnapshot& rig,
+                                  float units_per_meter, bool apply_game_camera,
+                                  std::array<std::array<float, 4>, 4>& out_proj_rows,
+                                  std::array<std::array<float, 4>, 2>& out_z_rows) const;
+  // While set, SubmitFrame publishes these views (GetPresentEyeViews). Video thread.
+  void SetReplaySubmitViews(const std::array<XREyeView, 2>* views)
+  {
+    m_replay_submit_views = views;
+  }
+
+  // Replay requests, from the pacing thread to the video thread. In frame-first mode the pacing
+  // thread begins each headset frame, locates the views for its display time and asks the video
+  // thread for a replay of the sealed frame drawn from them; it ends the frame with the newest
+  // published one when the replay is late.
+  struct ReplayRequest
+  {
+    u64 serial = 0;
+    XrTime display_time = 0;
+    std::array<XREyeView, 2> views{};
+    u64 swapchain_generation = 0;
+  };
+  // Video thread: whether a sealed frame can be replayed (frame-first pacing).
+  void SetReplayAvailable(bool available);
+  bool IsReplayAvailable() const { return m_replay_available.load(std::memory_order_acquire); }
+  // Video thread: the pending request, taken out of the mailbox.
+  bool HasPendingReplayRequest() const
+  {
+    return m_replay_request_pending.load(std::memory_order_acquire);
+  }
+  std::optional<ReplayRequest> TakeReplayRequest();
+  // Video thread: the request was served, published or not.
+  void AnswerReplayRequest(u64 serial);
   const std::array<XrViewConfigurationView, 2>& GetViewConfigViews() const
   {
     return m_view_config_views;
   }
+  // The eye resolution scale (GFX_VR_RESOLUTION_SCALE) baked into GetViewConfigViews().
+  float GetEyeResolutionScale() const { return m_eye_resolution_scale; }
+  // Scale whose swapchain recreation failed; not retried until the setting changes. 0 = none.
+  float GetFailedEyeResolutionScale() const { return m_failed_eye_resolution_scale; }
 
   // Compute per-eye projection rows with head rotation and eye position baked in.
   //
@@ -405,6 +727,18 @@ public:
       std::array<std::array<float, 4>, 4>& out_proj_rows,
       std::array<std::array<float, 4>, 2>& out_z_rows) const;
 
+  // Changes whenever the inputs of the projection rows above may have changed: a new
+  // LocateViews (including recenters), a session reset or a Camera Anchor commit. Projection
+  // rows built from one generation stay valid until the next. Video thread only.
+  u64 GetPoseGeneration() const { return m_pose_generation; }
+
+  // CPU culling volume of the game-camera rig (same pose as GetEyeProjectionRows): a symmetric
+  // frustum, as four row-major float4 rows (clip = rows * viewPos, x/y against w), that
+  // contains both eyes' frusta plus a small margin. Returns false while no pose is available
+  // or the eyes diverge too far for a single frustum.
+  bool GetHeadCullProjection(float units_per_meter,
+                             std::array<std::array<float, 4>, 4>& out_rows) const;
+
   // ---- Camera Anchor (Elements Group Override "CameraAnchor" handling) ----
   // Anchors the VR camera to a game element's view-space origin (e.g. a character's
   // head for first-person view). Video-thread only, like m_submitted_eye_views.
@@ -424,6 +758,17 @@ public:
   void SetPendingCameraAnchor(float x, float y, float z, const std::array<float, 9>& rotation,
                               float units_per_meter);
   void CommitCameraAnchorFrame();
+  // A VR patch's anchor (VR::CameraAnchorSource), taken when a game frame starts drawing, with the
+  // camera pitch: that frame is drawn from it. It wins over a draw's anchor in the commit, and is
+  // applied without the view-space smoothing (the patch smoothed it in world space). Video thread.
+  void LatchCameraAnchorSource();
+  // A Camera Anchor holds the camera: engaged, held while its source is missing, or gliding home.
+  bool IsCameraAnchorEngaged() const;
+  // The frame took a patch's anchor that hides the draws skinned to its bone (the head the view is
+  // in), until the frame ends. Video thread.
+  bool HasCameraAnchorBoneHide() const { return m_camera_anchor_hide.hide_radius > 0.0f; }
+  // The hide region of the frame's patch anchor (CameraAnchorMath::IsInHideRegion). Video thread.
+  const CameraAnchorMath::Anchor& GetCameraAnchorHide() const { return m_camera_anchor_hide; }
 
   // World scale everything VR-side must use this frame: the active camera anchor's scale while
   // one is engaged (smoothed, so engaging/releasing glides), else the live global setting.
@@ -493,12 +838,33 @@ public:
   XrCompositionLayerFlags GetProjectionLayerExtraFlags() const;
 
 private:
-  struct PublishedXRFrame;
-
+  // One eye of the camera rig in game view space: eye-local -> view rotation (row-major; its
+  // columns are the eye's axes, the eye looking down -Z), eye position in game units and the
+  // eye's FOV. Shared by the GS projection rows and the CPU culling frustum.
+  struct EyeRig
+  {
+    std::array<std::array<float, 3>, 3> m;
+    std::array<float, 3> e;
+    XrFovf fov;
+  };
+  std::array<EyeRig, 2> ComputeEyeRigs(float units_per_meter, bool apply_game_camera) const;
+  // ComputeEyeRigs from explicit tracking-adjusted views and rig inputs (the live ones are
+  // GetTrackingAdjustedEyeViews and CaptureRigSnapshot).
+  std::array<EyeRig, 2> ComputeEyeRigsFrom(const std::array<XREyeView, 2>& eye_views,
+                                           const RigSnapshot& rig, float units_per_meter,
+                                           bool apply_game_camera) const;
+  static void ProjectionRowsFromRigs(const std::array<EyeRig, 2>& rigs,
+                                     std::array<std::array<float, 4>, 4>& out_proj_rows,
+                                     std::array<std::array<float, 4>, 2>& out_z_rows);
   void GetEyeProjectionRowsImpl(
       float units_per_meter, bool apply_game_camera,
       std::array<std::array<float, 4>, 4>& out_proj_rows,
       std::array<std::array<float, 4>, 2>& out_z_rows) const;
+  // The tracking mode applied to views (GetTrackingAdjustedEyeViews without the home position
+  // setup).
+  static std::array<XREyeView, 2> AdjustViewsForTracking(const std::array<XREyeView, 2>& views,
+                                                         OpenXRTrackingMode mode,
+                                                         const XrVector3f& home_position);
 
   // XR_FB_passthrough: usable when the extension loaded and the system reports support.
   bool IsFBPassthroughUsable() const;
@@ -514,30 +880,82 @@ private:
       const std::array<Common::VR::OpenXRControllerState, 2>& controllers);
   void CacheSubmittedFrame(const std::vector<XrCompositionLayerBaseHeader*>& layers);
   void UpdateHaptics();
+  // In-game VR menu: open/close edges, release latch, select and scroll accumulation from the
+  // raw controller state. Input thread only.
+  void UpdateMenuGate(const std::array<Common::VR::OpenXRControllerState, 2>& controllers);
+  void ResetMenuGate();
   // Core of GetControllerAnchorViewPose without the per-frame cache: maps an aim pose
-  // (reference space) into game view space. Frame/video-thread only.
-  bool MapAimPoseToGameView(const Common::VR::OpenXRPoseState& aim, float units_per_meter,
-                            std::array<float, 3>* out_position,
-                            std::array<float, 9>* out_rotation) const;
+  // (reference space) into game view space, by `mapping` (the live CaptureAimMapping on the video
+  // thread, the published one on the input thread).
+  // `remove_camera_pitch` false: relative to the game camera's level frame (no
+  // LatchGameCameraPitch).
+  // apply_camera_anchor false: as the virtual screen is drawn (the tracked eye rows), in front of
+  // the head whatever the Camera Anchor, Camera Height and Forward do.
+  bool MapAimPoseToGameView(const AimMapping& mapping, const Common::VR::OpenXRPoseState& aim,
+                            float units_per_meter, std::array<float, 3>* out_position,
+                            std::array<float, 9>* out_rotation, bool remove_camera_pitch = true,
+                            bool apply_camera_anchor = true) const;
   // Computes the intersection of the aim ray with the virtual screen (flat panel quad in
   // flat-screen mode, ortho virtual screen otherwise), using the same transform chain the
   // renderer uses to place that screen.
-  void ComputeVirtualScreenHit(const Common::VR::OpenXRPoseState& aim,
+  void ComputeVirtualScreenHit(const AimMapping& mapping, const Common::VR::OpenXRPoseState& aim,
                                Common::VR::OpenXRScreenHit* out_hit) const;
-  // XrTime of "now" via the platform time-conversion extension; falls back to the
-  // predicted display time when unavailable. Input wants measured poses — locating at the
-  // predicted display time extrapolates fast controller motion several frames ahead.
+  // The up axis of that screen in the reference space (OpenXRControllerState::screen_up).
+  std::array<float, 3> ComputeScreenUp(const AimMapping& mapping) const;
+  // The aim pose relative to the game camera in meters (OpenXRControllerState::view_pose), from
+  // MapAimPoseToGameView. Invalid in flat-screen mode.
+  void ComputeViewPose(const AimMapping& mapping, const Common::VR::OpenXRPoseState& aim,
+                       Common::VR::OpenXRPoseState* out_pose,
+                       bool remove_camera_pitch = true) const;
+  // MapAimPoseToGameView's first step: the aim pose relative to the camera rig, its position in
+  // meters (from the eyes' home position, with the tracking mode), before the Camera Anchor's
+  // rotation and position, turned with the eyes by the Lean Back Angle. apply_game_camera: as the
+  // eyes are rendered from the game camera, with Camera Height and Forward.
+  static XrPosef RigAimPose(const AimMapping& mapping, const Common::VR::OpenXRPoseState& aim,
+                            bool apply_game_camera);
+  // LatchCameraAnchorSource: the frames latched, those the CPU thread had already published a
+  // newer field's anchor for (the GPU thread's lag), and those moved onto their own frame's camera
+  // (a patch's frame pairs), logged every 600 frames.
+  int m_camera_anchor_latches = 0;
+  int m_camera_anchor_latches_behind = 0;
+  int m_camera_anchor_latches_rebased = 0;
+  // OpenXRControllerState::rig_pose: RigAimPose as the eyes are rendered from the game camera.
+  // Invalid in flat-screen mode.
+  static void ComputeRigPose(const AimMapping& mapping, const Common::VR::OpenXRPoseState& aim,
+                             Common::VR::OpenXRPoseState* out_pose);
+  // XrTime of "now" via the platform time-conversion extension, 0 when unavailable.
+  XrTime GetNowTime();
+  // Input wants measured poses — locating at the predicted display time extrapolates fast
+  // controller motion several frames ahead. "Now", but never later than the frame's display
+  // time; the display time when the conversion is unavailable.
   XrTime GetInputSampleTime();
   void EnsureHomePositionFromCurrentViews() const;
   std::array<XREyeView, 2> GetTrackingAdjustedEyeViews() const;
   void ResetInputActionsState();
   void SetSessionFocused(bool focused, bool pause_emulation_when_unfocused = true);
+  // Records and tells the end of the session, unless Dolphin asked for it (ShutdownSession).
+  void NoteSessionEnd(SessionEnd end);
   void HandleSessionStateChange(XrSessionState new_state);
-  // World-locked quad pose for the flat panel. Refresh from video-thread view data after a
-  // reference-space rebase; serialize readers because input sampling also queries this pose.
+  // World-locked quad pose for the flat panel, in reference space; raised around the head by the
+  // Lean Back Angle. In a VR stereo session (the frames a game composes in RAM), the virtual
+  // screen's pose instead. The anchor is only captured on the video thread
+  // (RefreshFlatScreenAnchor): this also runs on the Vulkan submit worker, which must not read
+  // the eye views.
   XrPosef GetFlatScreenPose() const;
-  void RefreshFlatScreenPose();
+  // Video thread, after LocateViews refreshed m_eye_views: consumes a re-anchor request from a
+  // reference-space change or recenter, and anchors the panel to the head when it has no anchor.
+  void RefreshFlatScreenAnchor();
+  // Where the virtual screen is, in reference space: vr_screen_distance in front of the home
+  // position, raised by the Lean Back Angle, as GeometryShaderManager places it in the game's view
+  // (video thread).
+  XrPosef GetVirtualScreenPose() const;
+  // The flat panel's pose for the input thread, which must not capture the anchor (eye views
+  // belong to the video thread), with the distance and lean (radians) of its aim mapping. Returns
+  // nullopt until the video thread has anchored the panel.
+  std::optional<XrPosef> GetAnchoredFlatScreenPose(float distance, float lean_back) const;
   void CaptureStartupDisplayRefreshRateFromExtension();
+  // XR pacing thread: logs the GPU FIFO state when the game stops sending frames.
+  void LogGameStall(bool no_fresh_frame);
   void SetStartupDisplayRefreshRate(float refresh_rate_hz, std::string_view source);
 
   // Request a specific display refresh rate from the OpenXR runtime. Only supported when
@@ -608,6 +1026,9 @@ private:
   float m_camera_anchor_pending_upm = 0.0f;
   float m_camera_anchor_target_upm = 0.0f;
   float m_camera_anchor_upm = 0.0f;
+  // The frame being drawn took a VR patch's anchor (LatchCameraAnchorSource), and its bone hide.
+  bool m_camera_anchor_from_source = false;
+  CameraAnchorMath::Anchor m_camera_anchor_hide;
 
   // Cached xrGetInstanceProcAddr result for the platform time-conversion function
   // (xrConvertWin32PerformanceCounterToTimeKHR / xrConvertTimespecTimeToTimeKHR).
@@ -660,6 +1081,11 @@ private:
   bool m_focus_pause_pending = false;
   bool m_resume_after_pending_focus_pause = false;
   bool m_exit_render_loop = false;
+  std::atomic<SessionEnd> m_session_end{SessionEnd::None};
+  // Set by ShutdownSession() before xrRequestExitSession: the EXITING that follows is Dolphin's.
+  std::atomic<bool> m_exit_requested{false};
+  bool m_direct_present_active = false;  // Video thread only; see SetDirectPresentActive.
+  u64 m_pose_generation = 0;             // Video thread only; see GetPoseGeneration.
 
   XrFrameState m_frame_state{XR_TYPE_FRAME_STATE};
   XrViewStateFlags m_view_state_flags = 0;
@@ -669,23 +1095,49 @@ private:
   std::atomic<int64_t> m_predicted_display_period_snapshot{0};
   std::atomic<bool> m_should_render_snapshot{false};
 
+  // ---- XR input thread ----
+  // Polls the controllers (xrSyncActions and the pose locates) at GFX_VR_INPUT_POLL_HZ on its
+  // own thread. The frame loop only runs at the game's frame rate (30 Hz in Skyward Sword on
+  // PC), far too slow for a MotionPlus sword swing. Started with the session's input actions;
+  // while it is not running, WaitFrame polls once per frame instead.
+  void StartInputThread();
+  void StopInputThread();
+  bool IsInputThreadActive() const
+  {
+    return m_input_thread_running.load(std::memory_order_acquire);
+  }
+  void InputThreadLoop();
+  // The input thread owns the input state while it runs and resets it itself when the session
+  // stops; the frame thread's session-state handling resets it otherwise.
+  void ResetInputActionsStateUnlessPolling();
+  std::thread m_input_thread;
+  std::atomic<bool> m_input_thread_running{false};
+  std::atomic<bool> m_input_thread_should_exit{false};
+  // Polling thread only: UpdateHaptics and the diagnostic log are throttled by time.
+  u64 m_last_haptics_update_us = 0;
+  u64 m_last_input_log_us = 0;
+
   // ---- XR pacing thread state ----
   void FrameThreadLoop();
 
   struct PublishedXRFrame
   {
     bool valid = false;
+    // Swapchain generation the content was rendered into.
+    u64 generation = 0;
     bool is_quad = false;
-    bool is_stereo_quad = false;
     std::array<XrCompositionLayerProjectionView, 2> views{};
     XrCompositionLayerFlags layer_flags = 0;
-    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-    std::array<XrCompositionLayerQuad, 2> stereo_quads{};
-    uint32_t stereo_quad_count = 0;
+    // Flat panel: quad_count quads (1 for both eyes, or left + right).
+    std::array<XrCompositionLayerQuad, 2> quads{
+        {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}}};
+    uint32_t quad_count = 0;
   };
 
   std::thread m_frame_thread;
   std::atomic<bool> m_frame_thread_running{false};
+  // 5 s pacing windows in a row without a new frame from the running game (pacing thread only).
+  u32 m_stall_windows = 0;
   std::atomic<bool> m_frame_thread_should_exit{false};
   std::mutex m_publish_mutex;
   std::condition_variable m_publish_cv;
@@ -709,6 +1161,22 @@ private:
   bool m_stop_confirmation_previous_primary = false;
   bool m_stop_confirmation_previous_secondary = false;
 
+  // Frame interpolation replays (see ReplayRequest). The request and the serials are guarded by
+  // m_publish_mutex; m_replay_request_pending lets the video thread poll without the lock.
+  std::atomic<bool> m_replay_available{false};
+  std::atomic<bool> m_replay_request_pending{false};
+  ReplayRequest m_replay_request;
+  u64 m_replay_request_serial = 0;
+  u64 m_replay_answer_serial = 0;
+  // Pacing thread, frame-first mode: asks the video thread for a replay drawn from this headset
+  // frame's views. Returns whether the GPU thread must be woken for a new request;
+  // *out_serial is the request to wait for (0 = none, the views could not be located).
+  bool RequestReplayForFrame(XrTime display_time, u64* out_serial);
+  // The replays' views through tracking loss (RequestReplayForFrame's thread only).
+  TrackedViews m_replay_tracked_views;
+  // Set while the video thread submits a replay (GetPresentEyeViews).
+  const std::array<XREyeView, 2>* m_replay_submit_views = nullptr;
+
   // OpenXR input action set used to expose VR controller input to Dolphin's
   // regular controller mapping UI.
   XrActionSet m_input_action_set = XR_NULL_HANDLE;
@@ -717,6 +1185,8 @@ private:
   XrAction m_action_secondary_click = XR_NULL_HANDLE;
   XrAction m_action_frame_x_click = XR_NULL_HANDLE;
   XrAction m_action_frame_y_click = XR_NULL_HANDLE;
+  XrAction m_action_button_3_click = XR_NULL_HANDLE;
+  XrAction m_action_button_4_click = XR_NULL_HANDLE;
   XrAction m_action_menu_click = XR_NULL_HANDLE;
   XrAction m_action_system_click = XR_NULL_HANDLE;
   XrAction m_action_view_click = XR_NULL_HANDLE;
@@ -725,6 +1195,7 @@ private:
   XrAction m_action_dpad_down_click = XR_NULL_HANDLE;
   XrAction m_action_dpad_left_click = XR_NULL_HANDLE;
   XrAction m_action_dpad_right_click = XR_NULL_HANDLE;
+  XrAction m_action_shoulder_click = XR_NULL_HANDLE;
   XrAction m_action_thumbstick_click = XR_NULL_HANDLE;
   XrAction m_action_trigger_click = XR_NULL_HANDLE;
   XrAction m_action_squeeze_click = XR_NULL_HANDLE;
@@ -739,12 +1210,89 @@ private:
   std::array<XrSpace, 2> m_aim_spaces{XR_NULL_HANDLE, XR_NULL_HANDLE};
   std::array<XrSpace, 2> m_grip_spaces{XR_NULL_HANDLE, XR_NULL_HANDLE};
   std::array<bool, 2> m_haptics_active{false, false};
+  // Until when (Common::Timer::NowUs) a one-shot UI pulse is playing; game rumble must not
+  // stop it early.
+  std::array<u64, 2> m_haptic_pulse_until_us{};
+
+  // In-game VR menu gate (input thread only, see UpdateMenuGate).
+  struct MenuGateState
+  {
+    Common::VR::OpenXRMenuInput input;
+    bool release_pending = false;
+    bool previous_toggle = false;
+    bool previous_close = false;
+    std::array<bool, 2> select_held{};
+    // A hand's select only counts after it was seen released while the menu is open, so a
+    // trigger held in game does not click the moment the panel appears.
+    std::array<bool, 2> select_armed{};
+    // Common::Timer::NowUs of the previous update, for the time-based scroll.
+    u64 last_update_us = 0;
+  };
+  MenuGateState m_menu_gate;
+  enum class MenuRequest : int
+  {
+    None,
+    Open,
+    Close,
+  };
+  std::atomic<MenuRequest> m_menu_request{MenuRequest::None};
+  std::atomic<bool> m_menu_binding_capture{false};
+  std::atomic<u64> m_menu_last_present_us{0};
+  // Panel layer shown by EndFrameDetached. m_menu_layer_serial is the open serial the layer may
+  // be shown for (0 = closed); SetMenuLayer calls for an older serial are dropped.
+  std::mutex m_menu_debug_pointer_mutex;
+  MenuDebugPointer m_menu_debug_pointer;
+  u64 m_menu_debug_pointer_time_us = 0;
+  std::mutex m_menu_layer_mutex;
+  bool m_menu_layer_visible = false;
+  uint32_t m_menu_layer_serial = 0;
+  XrCompositionLayerQuad m_menu_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  std::optional<XrCompositionLayerQuad> m_menu_handle;
+  std::array<XrCompositionLayerQuad, 2> m_menu_beams{};
+  uint32_t m_menu_beam_count = 0;
+  u64 m_recenter_generation = 0;  // Video thread only.
   std::array<XrPath, 2> m_logged_interaction_profiles{XR_NULL_PATH, XR_NULL_PATH};
 
   std::array<XrViewConfigurationView, 2> m_view_config_views{};
+  // The runtime's recommended sizes before the resolution scale.
+  std::array<XrViewConfigurationView, 2> m_recommended_view_config_views{};
+  float m_eye_resolution_scale = 1.0f;
+  float m_failed_eye_resolution_scale = 0.0f;  // Video thread only.
+  // The mode the eye swapchains were made for (see UpdateSwapchainMode). Video thread only.
+  bool m_swapchains_flat = false;
+  bool m_swapchain_mode_switch_failed = false;
+  // Swapchain generation whose flat panel images were rendered (NoteFlatImagesRendered).
+  u64 m_flat_rendered_generation = ~u64{0};
+  void ApplyEyeResolutionScale(float scale);
+
+  // Eye swapchain generations (see IsSwapchainGenerationRetired).
+  std::atomic<u64> m_swapchain_generation{0};
+  mutable std::mutex m_generation_mutex;
+  u64 m_last_submitted_generation = 0;
+  u32 m_end_frames_with_generation = 0;
+
+  // Parks the pacing thread between frames (outside the Wait/Begin/End protocol) so the video
+  // thread can swap swapchains. The thread keeps its last frame to re-submit afterwards.
+  bool PauseFrameThread();
+  void ResumeFrameThread();
+  std::atomic<bool> m_frame_thread_pause_requested{false};
+  bool m_frame_thread_paused = false;  // Guarded by m_publish_mutex.
   std::array<XrView, 2> m_views{};
   std::vector<XrEnvironmentBlendMode> m_supported_blend_modes;
+  // LocateViews' views through tracking loss; m_eye_views adds the agent's head pose to them.
+  TrackedViews m_tracked_views;
+  // LocateViews ran in this session (AimMapping::valid).
+  bool m_views_located = false;
   std::array<XREyeView, 2> m_eye_views{};
+  // Copy of m_eye_views[0].pose for UpdateInputActions, which runs on the pacing thread while
+  // LocateViews rewrites m_eye_views on the video thread.
+  mutable std::mutex m_input_head_pose_mutex;
+  XrPosef m_input_head_pose{};
+  // The head's centre (between the eyes) with the left eye's orientation, for the agent's hands.
+  XrPosef m_input_head_center{};
+  // The eyes' fields of view and orientations relative to m_input_head_pose's (for the patches'
+  // vr.eye_view), with the poses.
+  std::array<Common::VR::OpenXREyeViewState, 2> m_input_eye_views{};
   std::array<XREyeView, 2> m_rendered_eye_views{};
   std::array<XREyeView, 2> m_submitted_eye_views{};
 
@@ -764,23 +1312,41 @@ private:
   bool m_present_eye_views_valid = false;
   XrTime m_last_predicted_display_time = 0;
   std::atomic<double> m_estimated_display_period_ms{0.0};
-  float m_startup_display_refresh_rate_hz = 0.0f;
+  std::atomic<float> m_startup_display_refresh_rate_hz{0.0f};
 
   // "Home" head-center position, recorded from the first stable tracked pose.
   // All positional tracking is relative to this to avoid floor-level offsets.
   mutable bool m_home_set{false};
   mutable XrVector3f m_home_position{0.f, 0.f, 0.f};
   std::atomic<bool> m_recenter_requested{false};
+  std::atomic<float> m_agent_look_yaw_deg{0.0f};
+  std::atomic<float> m_agent_look_pitch_deg{0.0f};
+  std::atomic<float> m_agent_look_roll_deg{0.0f};
+  // LatchGameCameraPitch: read on the video thread, used on the input thread too.
+  std::atomic<float> m_game_camera_pitch{0.0f};
 
-  // Flat panel state. Reference-space events request a video-thread pose refresh; cached pose
-  // access is synchronized because OpenXR input sampling runs on the pacing thread. The
-  // composition layer member gives stable storage across xrEndFrame calls that reference it.
+  // SetAgentPose: the head, then the left and right hands.
+  void ApplyAgentHeadPose();
+  // The agent's head pose applied to given views (m_eye_views for ApplyAgentHeadPose).
+  void ApplyAgentHeadPoseTo(std::array<XREyeView, 2>& views) const;
+  std::optional<XrPosef> GetAgentHandPose(size_t hand) const;
+  mutable std::mutex m_agent_pose_mutex;
+  std::array<std::optional<AgentPose>, 3> m_agent_poses;
+  std::atomic<bool> m_agent_poses_active{false};
+  std::array<std::optional<AgentControls>, 2> m_agent_controls;
+  std::atomic<bool> m_agent_controls_active{false};
+
+  // Flat panel state. The anchor (head center + heading) is captured on the video thread
+  // (RefreshFlatScreenAnchor). Reference-space events, polled on the pacing thread, only request
+  // that: the eye views are still the old space's until the next LocateViews. The pose is rebuilt from it with the live screen
+  // distance. Guarded by a mutex because the input thread raycasts against it. The composition
+  // layer members give stable storage across the xrEndFrame call that references them.
   std::atomic<float> m_flat_screen_aspect{16.0f / 9.0f};
   std::atomic<bool> m_flat_screen_reanchor_pending{false};
-  mutable std::mutex m_flat_screen_pose_mutex;
-  mutable bool m_flat_screen_pose_valid = false;
-  mutable XrPosef m_flat_screen_pose{{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f}};
-  XrCompositionLayerQuad m_flat_quad_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  mutable std::mutex m_flat_screen_anchor_mutex;
+  std::optional<PanelMath::YawAnchor> m_flat_screen_anchor;
+  std::array<XrCompositionLayerQuad, 2> m_flat_quad_layers{
+      {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}}};
 };
 
 // Global instance — created by the backend during VideoBackend::Initialize().

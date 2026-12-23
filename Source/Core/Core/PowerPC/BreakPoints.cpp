@@ -20,6 +20,9 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
 #include "Core/System.h"
+#ifdef ENABLE_VR
+#include "Core/AgentServer/Tracepoints.h"
+#endif
 
 BreakPoints::BreakPoints(Core::System& system) : m_system(system)
 {
@@ -96,10 +99,10 @@ void BreakPoints::AddFromStrings(const TBreakPointsStr& bp_strings)
       iss.ignore();
     iss >> std::hex >> bp.address;
     iss >> flags;
-    bp.is_enabled = flags.find('n') != flags.npos;
-    bp.log_on_hit = flags.find('l') != flags.npos;
-    bp.break_on_hit = flags.find('b') != flags.npos;
-    if (flags.find('c') != std::string::npos)
+    bp.is_enabled = flags.contains('n');
+    bp.log_on_hit = flags.contains('l');
+    bp.break_on_hit = flags.contains('b');
+    if (flags.contains('c'))
     {
       iss >> std::ws;
       std::string condition;
@@ -276,12 +279,12 @@ void MemChecks::AddFromStrings(const TMemChecksStr& mc_strings)
     iss >> std::hex >> mc.start_address >> mc.end_address >> flags;
 
     mc.is_ranged = mc.start_address != mc.end_address;
-    mc.is_enabled = flags.find('n') != flags.npos;
-    mc.is_break_on_read = flags.find('r') != flags.npos;
-    mc.is_break_on_write = flags.find('w') != flags.npos;
-    mc.log_on_hit = flags.find('l') != flags.npos;
-    mc.break_on_hit = flags.find('b') != flags.npos;
-    if (flags.find('c') != std::string::npos)
+    mc.is_enabled = flags.contains('n');
+    mc.is_break_on_read = flags.contains('r');
+    mc.is_break_on_write = flags.contains('w');
+    mc.log_on_hit = flags.contains('l');
+    mc.break_on_hit = flags.contains('b');
+    if (flags.contains('c'))
     {
       iss >> std::ws;
       std::string condition;
@@ -429,6 +432,11 @@ bool TMemCheck::Action(Core::System& system, u64 value, u32 addr, bool write, si
   if (((write && is_break_on_write) || (!write && is_break_on_read)) &&
       EvaluateCondition(system, this->condition))
   {
+#ifdef ENABLE_VR
+    // The agent server's memory traces (watch tools): record who accesses the address.
+    if (AgentServer::Tracepoints::IsActive()) [[unlikely]]
+      AgentServer::Tracepoints::OnMemoryHit(system.GetPPCState(), addr, value, write);
+#endif
     if (log_on_hit)
     {
       auto& ppc_symbol_db = system.GetPPCSymbolDB();

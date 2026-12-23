@@ -3,9 +3,7 @@
 
 #include "DolphinQt/Config/VRConfigWidget.h"
 
-#include <fstream>
 #include <functional>
-#include <sstream>
 #include <utility>
 
 #include <fmt/format.h>
@@ -14,6 +12,7 @@
 #include <QFont>
 #include <QGridLayout>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QSignalBlocker>
 #include <QStyle>
@@ -29,6 +28,7 @@
 
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/ConfigLoaders/GameConfigLoader.h"
+#include "Core/ConfigLoaders/VRGameConfigLoader.h"
 #include "Core/ConfigManager.h"
 #include "DolphinQt/Config/ConfigControls/ConfigBool.h"
 #include "DolphinQt/Config/ConfigControls/ConfigChoice.h"
@@ -42,167 +42,6 @@
 
 namespace
 {
-constexpr std::string_view VR_SECTION_NAME = "Graphics.VR";
-constexpr std::string_view LEGACY_VR_SECTION_NAME = "GFX.VR";
-
-Config::Location GetVRLocation(const std::string& key)
-{
-  return {Config::System::GFX, "VR", key};
-}
-
-// Common::IniFile cannot round-trip the repeated `$Name` records used by the custom VR override
-// sections. Rewriting a per-game VR setting through IniFile therefore strips the names and merges
-// the override bodies. Replace only the two VR settings sections as text and preserve every other
-// section byte-for-byte.
-std::string ReadFileWithoutVRSettingsSections(const std::string& path)
-{
-  std::ifstream file(path);
-  if (!file.is_open())
-    return {};
-
-  std::ostringstream out;
-  bool skipping = false;
-  std::string line;
-  while (std::getline(file, line))
-  {
-    std::string trimmed = line;
-    if (!trimmed.empty() && trimmed.back() == '\r')
-      trimmed.pop_back();
-
-    if (trimmed == "[Graphics.VR]" || trimmed == "[GFX.VR]")
-    {
-      skipping = true;
-      continue;
-    }
-    if (skipping && !trimmed.empty() && trimmed.front() == '[')
-      skipping = false;
-
-    if (!skipping)
-      out << line << '\n';
-  }
-  return out.str();
-}
-
-class VRGameConfigLayerLoader final : public Config::ConfigLayerLoader
-{
-public:
-  VRGameConfigLayerLoader(std::string game_id, std::optional<u16> revision, bool global)
-      : ConfigLayerLoader(global ? Config::LayerType::GlobalGame : Config::LayerType::LocalGame),
-        m_game_id(std::move(game_id)), m_revision(revision), m_global(global)
-  {
-  }
-
-  void Load(Config::Layer* layer) override
-  {
-    Common::IniFile ini;
-    const std::string directory = m_global ? File::GetSysDirectory() + GAMESETTINGSVR_DIR DIR_SEP :
-                                             File::GetUserPath(D_GAMESETTINGSVR_IDX);
-
-    for (const std::string& filename : ConfigLoaders::GetGameIniFilenames(m_game_id, m_revision))
-    {
-      ini.Load(directory + filename, true);
-    }
-
-    LoadSection(layer, ini.GetSection(LEGACY_VR_SECTION_NAME));
-    LoadSection(layer, ini.GetSection(VR_SECTION_NAME));
-
-    // Keep old per-game files useful in the new controls. They are written back using the current
-    // names the next time the user changes a setting.
-    const Config::Location passthrough = GetVRLocation("Passthrough");
-    const Config::Location legacy_ar_mode = GetVRLocation("ARMode");
-    if (!layer->Exists(passthrough))
-    {
-      if (const std::optional<bool> value = layer->Get<bool>(legacy_ar_mode))
-        layer->Set(passthrough, *value);
-    }
-
-    const Config::Location forced_vbi = GetVRLocation("ForcedVBIFrequency");
-    const Config::Location legacy_auto_vbi = GetVRLocation("AutoVBIFromHMD");
-    if (!layer->Exists(forced_vbi))
-    {
-      if (const std::optional<bool> value = layer->Get<bool>(legacy_auto_vbi))
-      {
-        layer->Set(forced_vbi, *value ? Config::GFX_VR_FORCED_VBI_FREQUENCY_90 :
-                                        Config::GFX_VR_FORCED_VBI_FREQUENCY_OFF);
-      }
-    }
-  }
-
-  void Save(Config::Layer* layer) override
-  {
-    if (m_global)
-      return;
-
-    const std::string path = GetSavePath();
-    std::string base = ReadFileWithoutVRSettingsSections(path);
-    while (!base.empty() &&
-           (base.back() == '\n' || base.back() == '\r' || base.back() == ' '))
-    {
-      base.pop_back();
-    }
-    if (!base.empty())
-      base += '\n';
-
-    std::ostringstream out;
-    out << base;
-    bool wrote_header = false;
-
-    for (const auto& [location, value] : layer->GetLayerMap())
-    {
-      if (location.system != Config::System::GFX || location.section != "VR" || !value ||
-          location.key == "ARMode" || location.key == "AutoVBIFromHMD")
-      {
-        continue;
-      }
-
-      if (!wrote_header)
-      {
-        out << '[' << VR_SECTION_NAME << "]\n";
-        wrote_header = true;
-      }
-      out << location.key << " = " << *value << '\n';
-    }
-
-    File::CreateFullPath(path);
-    const std::string contents = out.str();
-    if (contents.empty())
-    {
-      File::Delete(path, File::IfAbsentBehavior::NoConsoleWarning);
-      return;
-    }
-
-    std::ofstream file(path, std::ios::trunc);
-    file << contents;
-  }
-
-private:
-  static void LoadSection(Config::Layer* layer, const Common::IniFile::Section* section)
-  {
-    if (!section)
-      return;
-
-    for (const auto& [key, value] : section->GetValues())
-      layer->Set(GetVRLocation(key), value);
-  }
-
-  std::string GetSavePath() const
-  {
-    const std::string directory = File::GetUserPath(D_GAMESETTINGSVR_IDX);
-    if (m_revision)
-    {
-      const std::string revision_path =
-          fmt::format("{}{}r{}.ini", directory, m_game_id, *m_revision);
-      if (File::Exists(revision_path))
-        return revision_path;
-    }
-    return fmt::format("{}{}.ini", directory, m_game_id);
-  }
-
-  const std::string m_game_id;
-  const std::optional<u16> m_revision;
-  const bool m_global;
-};
-
 void ResetTabPages(QTabWidget* tab)
 {
   while (tab->count() > 0)
@@ -227,23 +66,29 @@ void PopulateVRConfigTab(QTabWidget* tab, const std::string& path, const std::st
   }
 }
 
-bool HasTab(const QTabWidget* tab, const QString& name)
+int FindTab(const QTabWidget* tab, const QString& name)
 {
   for (int i = 0; i < tab->count(); ++i)
   {
     if (tab->tabText(i) == name)
-      return true;
+      return i;
   }
-  return false;
+  return -1;
+}
+
+void SelectTab(QTabWidget* tab, const QString& name)
+{
+  if (const int index = FindTab(tab, name); index >= 0)
+    tab->setCurrentIndex(index);
 }
 }  // namespace
 
 VRConfigWidget::VRConfigWidget(std::string game_id, std::optional<u16> revision, QWidget* parent)
     : QWidget(parent), m_game_id(std::move(game_id)), m_revision(revision),
       m_layer(std::make_unique<Config::Layer>(
-          std::make_unique<VRGameConfigLayerLoader>(m_game_id, m_revision, false))),
+          ConfigLoaders::GenerateVRGameConfigLoader(m_game_id, m_revision, false))),
       m_global_layer(std::make_unique<Config::Layer>(
-          std::make_unique<VRGameConfigLayerLoader>(m_game_id, m_revision, true)))
+          ConfigLoaders::GenerateVRGameConfigLoader(m_game_id, m_revision, true)))
 {
   CreateWidgets();
   m_saved_layer_state = GetLayerState();
@@ -430,6 +275,13 @@ void VRConfigWidget::CreateWidgets()
             [](float value) { return QString::asprintf("%.2f", value); });
   camera_layout->addWidget(
       make_bool(tr("Controller Anchor"), Config::GFX_VR_ENABLE_CONTROLLER_ANCHOR), 4, 0, 1, 3);
+  // N64 games in Wii64 or the Virtual Console: their horizontal field of view (0: off).
+  add_float(camera_layout, 5, tr("N64 Field of View:"), Config::GFX_VR_N64_FOV_MIN,
+            Config::GFX_VR_N64_FOV_MAX, Config::GFX_VR_N64_FOV, Config::GFX_VR_N64_FOV_STEP,
+            [](float value) {
+              return value < 1.0f ? VRConfigWidget::tr("Off") :
+                                    QString::asprintf("%.0f deg", value);
+            });
 
   auto* virtual_screen_group = new QGroupBox(tr("Virtual Screen"));
   auto* virtual_screen_layout = new QGridLayout(virtual_screen_group);
@@ -508,8 +360,14 @@ void VRConfigWidget::CreateWidgets()
   rendering_layout->addWidget(new QLabel(tr("Foveated Rendering:")), 3, 0);
   rendering_layout->addWidget(foveation_level, 3, 1);
   rendering_layout->addWidget(make_bool(tr("Dynamic"), Config::GFX_VR_FOVEATION_DYNAMIC), 3, 2);
-  rendering_layout->addWidget(
-      make_bool(tr("Foveate Game Render (EFB)"), Config::GFX_VR_EFB_FOVEATION), 4, 1, 1, 2);
+  auto* foveate_efb = make_bool(tr("Smart Foveated EFB"), Config::GFX_VR_EFB_FOVEATION);
+  foveate_efb->setToolTip(
+      tr("Also foveates the game's own render passes (the EFB), not just the eye buffers "
+         "(Vulkan). Each pass is tried with and without foveation and keeps it only where the "
+         "frame renders faster, counting its effect on the passes after it. The results are "
+         "remembered per game and re-checked as scenes change. Takes effect on the next "
+         "launch."));
+  rendering_layout->addWidget(foveate_efb, 4, 1, 1, 2);
 
   general_layout->addWidget(openxr_group);
   general_layout->addWidget(camera_group);
@@ -527,7 +385,13 @@ void VRConfigWidget::CreateWidgets()
   hacks_group_layout->addWidget(
       make_bool(tr("Don't Clear Screen"), Config::GFX_VR_DONT_CLEAR_SCREEN));
   hacks_group_layout->addWidget(
-      make_bool(tr("Disable CPU Culling in VR"), Config::GFX_VR_DISABLE_CPU_CULL));
+      make_bool(tr("Head-Rotated CPU Culling"), Config::GFX_VR_HEAD_CPU_CULL));
+  hacks_group_layout->addWidget(
+      make_bool(tr("Non-Blocking EFB Reads"), Config::GFX_VR_NONBLOCKING_EFB_ACCESS));
+  hacks_group_layout->addWidget(
+      make_bool(tr("Non-Blocking EFB Copies"), Config::GFX_VR_ASYNC_EFB_COPIES));
+  hacks_group_layout->addWidget(
+      make_bool(tr("Non-Blocking Perf Queries"), Config::GFX_VR_NONBLOCKING_PERF_QUERIES));
   hacks_group_layout->addWidget(make_bool(tr("Remove Cinematic Bars"), Config::GFX_VR_REMOVE_BARS));
   hacks_group_layout->addWidget(
       make_bool(tr("Frame Size from XFB Copy"), Config::GFX_VR_FRAME_SIZE_FROM_XFB));
@@ -539,7 +403,20 @@ void VRConfigWidget::CreateWidgets()
       make_bool(tr("Ortho Scissor Fix"), Config::GFX_VR_ORTHO_SCISSOR_FIX));
   hacks_group_layout->addWidget(make_bool(tr("Detect Skybox"), Config::GFX_VR_DETECT_SKYBOX));
   hacks_group_layout->addWidget(
+      make_bool(tr("Skip Background Fill"), Config::GFX_VR_SKIP_BACKGROUND_FILL));
+  hacks_group_layout->addWidget(
       make_bool(tr("Layered Palette Conversion Path"), Config::GFX_VR_METROID_THERMAL_VISOR_FIX));
+  auto* gaze_ram_copies = mark_default(new ConfigChoiceMap<int>(
+      {{tr("Off"), Config::GFX_VR_GAZE_RAM_COPIES_OFF},
+       {tr("Reticle on a Head-Locked HUD"), Config::GFX_VR_GAZE_RAM_COPIES_HEAD},
+       {tr("Reticle in the 3D Scene"), Config::GFX_VR_GAZE_RAM_COPIES_VIEW}},
+      Config::GFX_VR_GAZE_RAM_COPIES, layer, m_global_layer.get()));
+  auto* gaze_ram_copies_layout = new QHBoxLayout;
+  gaze_ram_copies_layout->addWidget(new QLabel(tr("Screen Read-Backs:")));
+  gaze_ram_copies_layout->addWidget(gaze_ram_copies, 1);
+  hacks_group_layout->addLayout(gaze_ram_copies_layout);
+  hacks_group_layout->addWidget(
+      make_bool(tr("Screen Copies Follow Each Eye"), Config::GFX_VR_PER_EYE_SCREEN_COPIES));
 
   auto* framerate_group = new QGroupBox(tr("Framerate"));
   auto* framerate_layout = new QGridLayout(framerate_group);
@@ -563,6 +440,8 @@ void VRConfigWidget::CreateWidgets()
   framerate_layout->addWidget(requested_refresh_rate, 1, 1);
   framerate_layout->addWidget(
       make_bool(tr("Eager Frame Heartbeat"), Config::GFX_VR_EAGER_HEARTBEAT), 2, 0, 1, 2);
+  framerate_layout->addWidget(
+      make_bool(tr("Frame Interpolation"), Config::GFX_VR_FRAME_INTERPOLATION), 3, 0, 1, 2);
 
   auto* shaders_group = new QGroupBox(tr("Shaders"));
   auto* shaders_layout = new QVBoxLayout(shaders_group);
@@ -579,7 +458,9 @@ void VRConfigWidget::CreateWidgets()
   passthrough_layout->addWidget(
       make_bool(tr("Remove Black EFB Clears"), Config::GFX_VR_PASSTHROUGH_REMOVE_BLACK_CLEARS), 2,
       0, 1, 3);
-  add_float(passthrough_layout, 3, tr("Scene Opacity:"),
+  passthrough_layout->addWidget(make_bool(tr("Sky as Passthrough"), Config::GFX_VR_PASSTHROUGH_SKY),
+                                3, 0, 1, 3);
+  add_float(passthrough_layout, 4, tr("Scene Opacity:"),
             Config::GFX_VR_PASSTHROUGH_SCENE_OPACITY_MIN,
             Config::GFX_VR_PASSTHROUGH_SCENE_OPACITY_MAX, Config::GFX_VR_PASSTHROUGH_SCENE_OPACITY,
             Config::GFX_VR_PASSTHROUGH_SCENE_OPACITY_STEP,
@@ -588,8 +469,8 @@ void VRConfigWidget::CreateWidgets()
       {{tr("Exact"), VRPassthroughCoverageMode::Exact},
        {tr("Fast"), VRPassthroughCoverageMode::Fast}},
       Config::GFX_VR_PASSTHROUGH_COVERAGE_MODE, layer, m_global_layer.get()));
-  passthrough_layout->addWidget(new QLabel(tr("Coverage Mode:")), 4, 0);
-  passthrough_layout->addWidget(coverage_mode, 4, 1, 1, 2);
+  passthrough_layout->addWidget(new QLabel(tr("Coverage Mode:")), 5, 0);
+  passthrough_layout->addWidget(coverage_mode, 5, 1, 1, 2);
 
   auto* tracking_group = new QGroupBox(tr("Tracking"));
   auto* tracking_layout = new QGridLayout(tracking_group);
@@ -631,16 +512,16 @@ void VRConfigWidget::CreateWidgets()
   auto* tabs = new QTabWidget;
   tabs->addTab(GetWrappedWidget(general_page), tr("General"));
   tabs->addTab(GetWrappedWidget(hacks_page), tr("Hacks"));
-  const int editor_index = tabs->addTab(editor_page, tr("Editor"));
+  m_editor_tab_index = tabs->addTab(editor_page, tr("Editor"));
 
-  connect(tabs, &QTabWidget::currentChanged, this, [this, editor_index](int index) {
-    if (index == editor_index)
+  connect(tabs, &QTabWidget::currentChanged, this, [this](int index) {
+    if (index == m_editor_tab_index)
     {
       m_layer->Save();
       RefreshEditorTabs();
     }
 
-    if (m_prev_tab_index == editor_index)
+    if (m_prev_tab_index == m_editor_tab_index)
       ReloadSettings();
 
     m_prev_tab_index = index;
@@ -659,6 +540,26 @@ void VRConfigWidget::CreateWidgets()
   setLayout(root_layout);
 
   RefreshEditorTabs();
+}
+
+void VRConfigWidget::showEvent(QShowEvent* event)
+{
+  QWidget::showEvent(event);
+  // The override panes write the file the editor shows. Show their changes, or the next keystroke
+  // here would save the old text over them. Reloading the text loses its scroll position, so only
+  // do it when the file changed.
+  if (m_prev_tab_index == m_editor_tab_index && ReadEditorFiles() != m_editor_files)
+    RefreshEditorTabs();
+}
+
+void VRConfigWidget::hideEvent(QHideEvent* event)
+{
+  QWidget::hideEvent(event);
+  // Leaving the editor for another pane, like leaving it for another tab.
+  if (m_prev_tab_index != m_editor_tab_index)
+    return;
+  ReloadSettings();
+  m_editor_files = ReadEditorFiles();
 }
 
 void VRConfigWidget::SaveSettings()
@@ -688,6 +589,8 @@ void VRConfigWidget::RefreshEditorTabs()
   if (!m_default_tab || !m_local_tab || m_game_id.empty())
     return;
 
+  const QString default_tab_name = m_default_tab->tabText(m_default_tab->currentIndex());
+  const QString local_tab_name = m_local_tab->tabText(m_local_tab->currentIndex());
   ResetTabPages(m_default_tab);
   ResetTabPages(m_local_tab);
 
@@ -696,18 +599,30 @@ void VRConfigWidget::RefreshEditorTabs()
   PopulateVRConfigTab(m_local_tab, File::GetUserPath(D_GAMESETTINGSVR_IDX), m_game_id, m_revision,
                       false);
 
-  const QString local_tab_name = QString::fromStdString(m_game_id + ".ini");
-  if (!HasTab(m_local_tab, local_tab_name))
+  const QString game_tab_name = QString::fromStdString(m_game_id + ".ini");
+  if (FindTab(m_local_tab, game_tab_name) < 0)
   {
     m_local_tab->addTab(
         new GameConfigEdit(nullptr, QString::fromStdString(GetLocalINIPath()), false),
-        local_tab_name);
+        game_tab_name);
   }
+
+  SelectTab(m_default_tab, default_tab_name);
+  SelectTab(m_local_tab, local_tab_name);
 }
 
 std::string VRConfigWidget::GetLocalINIPath() const
 {
   return File::GetUserPath(D_GAMESETTINGSVR_IDX) + m_game_id + ".ini";
+}
+
+std::vector<std::string> VRConfigWidget::ReadEditorFiles() const
+{
+  std::vector<std::string> files;
+  for (const std::string& filename : ConfigLoaders::GetGameIniFilenames(m_game_id, m_revision))
+    File::ReadFileToString(File::GetUserPath(D_GAMESETTINGSVR_IDX) + filename,
+                           files.emplace_back());
+  return files;
 }
 
 std::string VRConfigWidget::GetLayerState() const

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <string_view>
 #include <unordered_map>
 
@@ -70,6 +71,12 @@ QString FormatRuntimeElementSummary(const ShaderHunter::RuntimeElementSignature&
                  .arg(sig.ortho_bottom_x100 / 100.0, 0, 'f', 2);
     parts << QObject::tr("Layer: %1").arg(sig.ortho_layer);
   }
+  if (sig.use_load)
+  {
+    parts << (sig.load_max < 0 ?
+                  QObject::tr("Projection Loads: %1 and later").arg(sig.load_min) :
+                  QObject::tr("Projection Loads: %1 to %2").arg(sig.load_min).arg(sig.load_max));
+  }
 
   parts << QObject::tr("Viewport: %1,%2 %3x%4")
                .arg(sig.viewport_x)
@@ -82,12 +89,23 @@ QString FormatRuntimeElementSummary(const ShaderHunter::RuntimeElementSignature&
                .arg(sig.scissor_right)
                .arg(sig.scissor_bottom);
   parts << QObject::tr("State: alpha=%1 ztest=%2 zupdate=%3 zfunc=%4 blend=%5/%6")
-               .arg(QStringLiteral("0x%1").arg(sig.alpha_test_hex, 8, 16, QLatin1Char('0')))
+               .arg(sig.any_alpha_ref ?
+                        QStringLiteral("0x%1xxxx")
+                            .arg(sig.alpha_test_hex >> 16, 4, 16, QLatin1Char('0')) :
+                        QStringLiteral("0x%1").arg(sig.alpha_test_hex, 8, 16, QLatin1Char('0')))
                .arg(sig.ztest ? QObject::tr("on") : QObject::tr("off"))
                .arg(sig.zupdate ? QObject::tr("on") : QObject::tr("off"))
                .arg(sig.zfunc)
                .arg(sig.blend_color_update ? QObject::tr("col") : QObject::tr("-"))
-               .arg(sig.blend_alpha_update ? QObject::tr("alpha") : QObject::tr("-"));
+               .arg(sig.any_alpha_update   ? QObject::tr("any alpha") :
+                    sig.blend_alpha_update ? QObject::tr("alpha") :
+                                             QObject::tr("-"));
+  if (sig.efb_copy >= 0)
+  {
+    parts << (sig.efb_copy == 2 ? QObject::tr("Only draws sampling a reduced EFB copy") :
+              sig.efb_copy      ? QObject::tr("Only draws sampling an EFB copy") :
+                                  QObject::tr("Only draws sampling no EFB copy"));
+  }
 
   return parts.join(QStringLiteral("\n"));
 }
@@ -225,6 +243,13 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
                             static_cast<int>(ElementsGroupManager::HandlingType::Screen));
   m_handling_combo->addItem(tr("Screen Pane"),
                             static_cast<int>(ElementsGroupManager::HandlingType::ScreenPane));
+  m_handling_combo->addItem(tr("Scene"),
+                            static_cast<int>(ElementsGroupManager::HandlingType::Scene));
+  m_handling_combo->setItemData(
+      m_handling_combo->count() - 1,
+      tr("A 2D draw that tests depth goes back in the 3D scene, where the game's camera shows "
+         "it, at the depth it writes (triangles an emulator sends already projected, Wii64)."),
+      Qt::ToolTipRole);
   m_handling_combo->addItem(tr("Fullscreen"),
                             static_cast<int>(ElementsGroupManager::HandlingType::Fullscreen));
   m_handling_combo->addItem(tr("Head Locked"),
@@ -248,6 +273,11 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
          "one-layer texture partially updated from a stereo EFB copy.\n"
          "Enable this only for effects that incorrectly duplicate the left eye into the right "
          "eye."));
+  m_mono_efb_copy_check = new QCheckBox(tr("Left Eye EFB Copies"));
+  m_mono_efb_copy_check->setToolTip(
+      tr("Show the left eye's picture in both eyes when this draw samples a copy of the screen, "
+         "for a frozen screen shown as a flat picture (a pause menu's background).\n"
+         "The copy stays that way for every draw that samples it afterwards."));
 
   m_screen_pane_depth_label = new QLabel(tr("Screen Pane Depth:"));
   m_screen_pane_depth_combo = new QComboBox;
@@ -265,6 +295,30 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
          "its multipart depth composition while X/Y remain fixed to the original screen pane.\n"
          "Flat uses the world-fixed 2D screen plane at the pane's original X/Y position, with\n"
          "zero visual thickness while retaining game depth for stable ordering."));
+
+  m_screen_pane_reference_label = new QLabel(tr("Reference Depth:"));
+  m_screen_pane_reference_spin = new QDoubleSpinBox;
+  m_screen_pane_reference_spin->setRange(0.0, 100000.0);
+  m_screen_pane_reference_spin->setDecimals(3);
+  m_screen_pane_reference_spin->setSingleStep(0.1);
+  m_screen_pane_reference_spin->setSpecialValueText(tr("Automatic"));
+  m_screen_pane_reference_spin->setValue(0.0);
+  m_screen_pane_reference_spin->setToolTip(
+      tr("The game depth (clip W, in game units) that lands on the virtual screen. Nearer parts\n"
+         "of the element come out in front of the screen, farther parts go behind it.\n"
+         "Automatic uses the depth of the element's model origin. Set a value for HUDs drawn in\n"
+         "camera space (their model origin is the camera itself), otherwise they end up a few\n"
+         "centimeters from your eyes and swing with every head movement."));
+
+  m_screen_pane_strength_label = new QLabel(tr("Depth Strength:"));
+  m_screen_pane_strength_spin = new QSpinBox;
+  m_screen_pane_strength_spin->setRange(0, 100);
+  m_screen_pane_strength_spin->setSuffix(QStringLiteral("%"));
+  m_screen_pane_strength_spin->setValue(100);
+  m_screen_pane_strength_spin->setToolTip(
+      tr("How much of the element's depth around the reference depth is kept in stereo.\n"
+         "100% keeps the depth the game drew; 0% puts the whole element flat on the virtual\n"
+         "screen. Lower it when the parts of an element come apart in stereo."));
 
   m_element_depth_label = new QLabel(tr("Element Depth:"));
   m_element_depth_spin = new QDoubleSpinBox;
@@ -438,6 +492,17 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
   m_runtime_use_viewport_check = new QCheckBox(tr("Viewport"));
   m_runtime_use_scissor_check = new QCheckBox(tr("Scissor"));
   m_runtime_use_render_state_check = new QCheckBox(tr("Render State"));
+  m_runtime_use_load_check = new QCheckBox(tr("Projection Load"));
+  m_runtime_use_load_check->setToolTip(
+      tr("Match the draw's projection load: how many projections its frame loaded before its "
+         "own. For elements drawn with the same projection as others, told apart by their "
+         "order in the frame."));
+  m_runtime_load_label = new QLabel(tr("Projection Loads:"));
+  m_runtime_load_min_spin = new QSpinBox;
+  m_runtime_load_min_spin->setRange(0, 9999);
+  m_runtime_load_max_spin = new QSpinBox;
+  m_runtime_load_max_spin->setRange(-1, 9999);
+  m_runtime_load_max_spin->setSpecialValueText(tr("No limit"));
 
   m_clear_efb_check = new QCheckBox(tr("Clear EFB Copy"));
   m_clear_efb_check->setToolTip(
@@ -492,9 +557,13 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
   form->addRow(m_profile_layers_label, m_profile_layers_list);
   form->addRow(tr("Handling:"), m_handling_combo);
   form->addRow(QString(), m_preserve_stereo_efb_check);
+  form->addRow(QString(), m_mono_efb_copy_check);
   form->addRow(m_screen_pane_depth_label, m_screen_pane_depth_combo);
+  form->addRow(m_screen_pane_reference_label, m_screen_pane_reference_spin);
+  form->addRow(m_screen_pane_strength_label, m_screen_pane_strength_spin);
   form->addRow(m_element_depth_label, m_element_depth_spin);
   form->addRow(m_units_per_meter_label, m_units_per_meter_spin);
+  m_depth_limits.AddRows(form);
   form->addRow(m_passthrough_opacity_label, m_passthrough_opacity_spin);
   form->addRow(m_anchor_right_label, m_anchor_right_spin);
   form->addRow(m_anchor_up_label, m_anchor_up_spin);
@@ -527,12 +596,20 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
   runtime_group_row->addWidget(m_runtime_use_viewport_check);
   runtime_group_row->addWidget(m_runtime_use_scissor_check);
   runtime_group_row->addWidget(m_runtime_use_render_state_check);
+  runtime_group_row->addWidget(m_runtime_use_load_check);
+  auto* runtime_load_row = new QHBoxLayout;
+  runtime_load_row->addWidget(m_runtime_load_label);
+  runtime_load_row->addWidget(m_runtime_load_min_spin);
+  runtime_load_row->addWidget(new QLabel(tr("to")));
+  runtime_load_row->addWidget(m_runtime_load_max_spin);
+  runtime_load_row->addStretch();
 
   auto* layout = new QVBoxLayout(this);
   layout->addLayout(form);
   layout->addWidget(m_capture_seed_button);
   layout->addWidget(m_runtime_element_summary_label);
   layout->addLayout(runtime_group_row);
+  layout->addLayout(runtime_load_row);
   auto* selected_match_buttons = new QHBoxLayout;
   selected_match_buttons->addWidget(m_add_current_match_button);
   selected_match_buttons->addWidget(m_remove_selected_match_button);
@@ -554,6 +631,8 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
           &ElementsGroupOverrideAddEditDialog::RefreshClearEFBUi);
   connect(m_handling_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
           &ElementsGroupOverrideAddEditDialog::RefreshHandlingUi);
+  connect(m_screen_pane_depth_combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+          &ElementsGroupOverrideAddEditDialog::RefreshHandlingUi);
   connect(m_capture_seed_button, &QPushButton::clicked, this,
           &ElementsGroupOverrideAddEditDialog::CaptureCurrentSeed);
   connect(m_view_textures_button, &QPushButton::clicked, this,
@@ -565,9 +644,10 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
   connect(m_selected_match_list, &QListWidget::itemSelectionChanged, this, [this]() {
     m_remove_selected_match_button->setEnabled(!m_selected_match_list->selectedItems().empty());
   });
-  for (QCheckBox* checkbox : {m_runtime_use_projection_check, m_runtime_use_projection_type_check,
-                              m_runtime_use_layer_check, m_runtime_use_viewport_check,
-                              m_runtime_use_scissor_check, m_runtime_use_render_state_check})
+  for (QCheckBox* checkbox :
+       {m_runtime_use_projection_check, m_runtime_use_projection_type_check,
+        m_runtime_use_layer_check, m_runtime_use_viewport_check, m_runtime_use_scissor_check,
+        m_runtime_use_render_state_check, m_runtime_use_load_check})
   {
     connect(checkbox, &QCheckBox::toggled, this, [this]() {
       m_runtime_element.use_projection = m_runtime_use_projection_check->isChecked();
@@ -576,6 +656,15 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
       m_runtime_element.use_viewport = m_runtime_use_viewport_check->isChecked();
       m_runtime_element.use_scissor = m_runtime_use_scissor_check->isChecked();
       m_runtime_element.use_render_state = m_runtime_use_render_state_check->isChecked();
+      m_runtime_element.use_load = m_runtime_use_load_check->isChecked();
+      RefreshRuntimeElementSummary();
+    });
+  }
+  for (QSpinBox* spin : {m_runtime_load_min_spin, m_runtime_load_max_spin})
+  {
+    connect(spin, &QSpinBox::valueChanged, this, [this]() {
+      m_runtime_element.load_min = m_runtime_load_min_spin->value();
+      m_runtime_element.load_max = m_runtime_load_max_spin->value();
       RefreshRuntimeElementSummary();
     });
   }
@@ -606,15 +695,21 @@ ElementsGroupOverrideAddEditDialog::ElementsGroupOverrideAddEditDialog(
         m_handling_combo->setCurrentIndex(handling_idx);
     }
     m_preserve_stereo_efb_check->setChecked(edit_override->preserve_stereo_efb);
+    m_mono_efb_copy_check->setChecked(edit_override->mono_efb_copy);
     {
       const int depth_idx =
           m_screen_pane_depth_combo->findData(static_cast<int>(edit_override->screen_pane_depth));
       if (depth_idx >= 0)
         m_screen_pane_depth_combo->setCurrentIndex(depth_idx);
     }
+    m_screen_pane_reference_spin->setValue(
+        std::max(edit_override->screen_pane_reference_depth, 0.0f));
+    m_screen_pane_strength_spin->setValue(
+        static_cast<int>(std::lround(edit_override->screen_pane_depth_strength * 100.0f)));
     m_element_depth_spin->setValue(edit_override->element_depth);
     if (edit_override->units_per_meter > 0.0f)
       m_units_per_meter_spin->setValue(edit_override->units_per_meter);
+    m_depth_limits.SetValues(edit_override->min_depth, edit_override->max_depth);
     m_passthrough_opacity_spin->setValue(edit_override->passthrough_opacity);
     m_anchor_right_spin->setValue(edit_override->anchor_right);
     m_anchor_up_spin->setValue(edit_override->anchor_up);
@@ -704,14 +799,24 @@ ElementsGroupManager::ElementGroupOverride ElementsGroupOverrideAddEditDialog::G
   result.preserve_stereo_efb =
       result.handling == ElementsGroupManager::HandlingType::Fullscreen &&
       m_preserve_stereo_efb_check->isChecked();
+  result.mono_efb_copy = result.handling != ElementsGroupManager::HandlingType::Skip &&
+                         result.handling != ElementsGroupManager::HandlingType::Flag &&
+                         m_mono_efb_copy_check->isChecked();
   result.screen_pane_depth = static_cast<ElementsGroupManager::ScreenPaneDepthMode>(
       m_screen_pane_depth_combo->currentData().toInt());
+  result.screen_pane_reference_depth =
+      m_screen_pane_reference_spin->value() > 0.0 ?
+          static_cast<float>(m_screen_pane_reference_spin->value()) :
+          -1.0f;
+  result.screen_pane_depth_strength = m_screen_pane_strength_spin->value() / 100.0f;
   result.runtime_element = m_runtime_element;
   result.profile_id = static_cast<MetroidElementProfile>(m_profile_combo->currentData().toInt());
   result.profile_layers = CollectProfileLayers();
   result.element_depth = m_element_depth_spin->value();
   result.units_per_meter = m_units_per_meter_spin->value() > 0.0 ? m_units_per_meter_spin->value() :
                                                                   -1.0f;
+  result.min_depth = m_depth_limits.GetMinDepth();
+  result.max_depth = m_depth_limits.GetMaxDepth();
   result.passthrough_opacity =
       result.handling == ElementsGroupManager::HandlingType::Passthrough ?
           static_cast<float>(m_passthrough_opacity_spin->value()) :
@@ -879,6 +984,8 @@ void ElementsGroupOverrideAddEditDialog::RefreshRuntimeElementSummary()
     groups << tr("Scissor");
   if (m_runtime_element.use_render_state)
     groups << tr("Render State");
+  if (m_runtime_element.use_load)
+    groups << tr("Projection Load");
 
   summary += tr("\nActive Groups: %1")
                  .arg(groups.isEmpty() ? tr("(none)") : groups.join(QStringLiteral(", ")));
@@ -890,12 +997,21 @@ void ElementsGroupOverrideAddEditDialog::RefreshRuntimeElementSummary()
   const QSignalBlocker viewport_blocker(m_runtime_use_viewport_check);
   const QSignalBlocker scissor_blocker(m_runtime_use_scissor_check);
   const QSignalBlocker render_blocker(m_runtime_use_render_state_check);
+  const QSignalBlocker load_blocker(m_runtime_use_load_check);
+  const QSignalBlocker load_min_blocker(m_runtime_load_min_spin);
+  const QSignalBlocker load_max_blocker(m_runtime_load_max_spin);
   m_runtime_use_projection_check->setChecked(m_runtime_element.use_projection);
   m_runtime_use_projection_type_check->setChecked(m_runtime_element.use_projection_type);
   m_runtime_use_layer_check->setChecked(m_runtime_element.use_layer);
   m_runtime_use_viewport_check->setChecked(m_runtime_element.use_viewport);
   m_runtime_use_scissor_check->setChecked(m_runtime_element.use_scissor);
   m_runtime_use_render_state_check->setChecked(m_runtime_element.use_render_state);
+  m_runtime_use_load_check->setChecked(m_runtime_element.use_load);
+  m_runtime_load_min_spin->setValue(m_runtime_element.load_min);
+  m_runtime_load_max_spin->setValue(m_runtime_element.load_max);
+  m_runtime_load_label->setEnabled(m_runtime_element.use_load);
+  m_runtime_load_min_spin->setEnabled(m_runtime_element.use_load);
+  m_runtime_load_max_spin->setEnabled(m_runtime_element.use_load);
 }
 
 void ElementsGroupOverrideAddEditDialog::RefreshHandlingUi()
@@ -921,7 +1037,18 @@ void ElementsGroupOverrideAddEditDialog::RefreshHandlingUi()
   m_element_depth_spin->setVisible(show_element_depth);
   m_screen_pane_depth_label->setVisible(show_screen_pane_depth);
   m_screen_pane_depth_combo->setVisible(show_screen_pane_depth);
+  // Reference depth and strength shape the 3D pane; Flat has no depth to shape.
+  const bool show_screen_pane_3d =
+      show_screen_pane_depth && static_cast<ElementsGroupManager::ScreenPaneDepthMode>(
+                                    m_screen_pane_depth_combo->currentData().toInt()) !=
+                                    ElementsGroupManager::ScreenPaneDepthMode::Flat;
+  m_screen_pane_reference_label->setVisible(show_screen_pane_3d);
+  m_screen_pane_reference_spin->setVisible(show_screen_pane_3d);
+  m_screen_pane_strength_label->setVisible(show_screen_pane_3d);
+  m_screen_pane_strength_spin->setVisible(show_screen_pane_3d);
   m_preserve_stereo_efb_check->setVisible(show_preserve_stereo_efb);
+  m_mono_efb_copy_check->setVisible(handling != ElementsGroupManager::HandlingType::Skip &&
+                                    !is_flag);
   m_units_per_meter_label->setVisible(show_units_per_meter);
   m_units_per_meter_spin->setVisible(show_units_per_meter);
   m_passthrough_opacity_label->setVisible(show_passthrough);
@@ -998,6 +1125,10 @@ void ElementsGroupOverrideAddEditDialog::RefreshMatchKindUi()
   m_runtime_use_viewport_check->setVisible(!profile_layer);
   m_runtime_use_scissor_check->setVisible(!profile_layer);
   m_runtime_use_render_state_check->setVisible(!profile_layer);
+  m_runtime_use_load_check->setVisible(!profile_layer);
+  m_runtime_load_label->setVisible(!profile_layer);
+  m_runtime_load_min_spin->setVisible(!profile_layer);
+  m_runtime_load_max_spin->setVisible(!profile_layer);
   m_selected_match_mode_combo->setVisible(!profile_layer);
   m_selected_match_list->setVisible(!profile_layer);
   m_add_current_match_button->setVisible(!profile_layer);
@@ -1026,6 +1157,9 @@ void ElementsGroupOverrideAddEditDialog::CaptureCurrentSeed()
   }
 
   m_runtime_element = status.seed_signature;
+  // The captured draw's own load, ready if the user ticks Projection Load.
+  m_runtime_element.load_min = m_runtime_element.projection_load;
+  m_runtime_element.load_max = m_runtime_element.projection_load;
   RefreshRuntimeElementSummary();
 }
 
@@ -1116,6 +1250,11 @@ void ElementsGroupOverrideAddEditDialog::OnAccept()
     QMessageBox::warning(this, tr("Elements Group Override"), tr("Name cannot be empty."));
     return;
   }
+  if (const QString depth_error = m_depth_limits.Validate(); !depth_error.isEmpty())
+  {
+    QMessageBox::warning(this, tr("Elements Group Override"), depth_error);
+    return;
+  }
   if (result.match_kind == ElementsGroupManager::MatchKind::ProfileLayer)
   {
     if (result.profile_id == MetroidElementProfile::None)
@@ -1140,7 +1279,8 @@ void ElementsGroupOverrideAddEditDialog::OnAccept()
   if (result.match_kind == ElementsGroupManager::MatchKind::RuntimeSignature &&
       !result.runtime_element.use_projection && !result.runtime_element.use_projection_type &&
       !result.runtime_element.use_layer && !result.runtime_element.use_viewport &&
-      !result.runtime_element.use_scissor && !result.runtime_element.use_render_state)
+      !result.runtime_element.use_scissor && !result.runtime_element.use_render_state &&
+      !result.runtime_element.use_load)
   {
     QMessageBox::warning(this, tr("Elements Group Override"),
                          tr("Enable at least one runtime signature group."));

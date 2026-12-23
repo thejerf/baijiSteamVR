@@ -539,6 +539,45 @@ void PixelShaderManager::SetVRPassthroughAlpha(float alpha)
   dirty = true;
 }
 
+void PixelShaderManager::SetVRSkyHorizon(const std::array<float4, 2>& lines)
+{
+  if (constants.vr_sky_horizon == lines)
+    return;
+  constants.vr_sky_horizon = lines;
+  dirty = true;
+}
+
+void PixelShaderManager::ClearVRSkyHorizon()
+{
+  if (constants.vr_sky_horizon[0][3] == 0.0f && constants.vr_sky_horizon[1][3] == 0.0f)
+    return;
+  constants.vr_sky_horizon = {};
+  dirty = true;
+}
+
+void PixelShaderManager::SetVRCoverageTint(bool tint)
+{
+  const float value = tint ? 1.0f : 0.0f;
+  if (constants.vr_coverage_tint == value)
+    return;
+  constants.vr_coverage_tint = value;
+  dirty = true;
+}
+
+void PixelShaderManager::SetVRViewport(float x, float y, float width, float height)
+{
+  m_vr_viewport = {x, y, width, height};
+}
+
+void PixelShaderManager::SetVRDrawId(u32 id)
+{
+  if (constants.vr_draw_id == id)
+    return;
+
+  constants.vr_draw_id = id;
+  dirty = true;
+}
+
 void PixelShaderManager::SetVRScreenDepthRange(float near_depth, float far_depth)
 {
   const float range = far_depth - near_depth;
@@ -557,10 +596,15 @@ void PixelShaderManager::DoState(PointerWrap& p)
   p.Do(m_indirect_dirty);
   p.Do(m_dest_alpha_dirty);
 
-  p.Do(constants);
+  // vr_sky_horizon and vr_coverage_tint are set for every draw. Leaving them out keeps the
+  // savestate layout, so existing savestates still load.
+  p.DoArray(reinterpret_cast<u8*>(&constants),
+            static_cast<u32>(offsetof(PixelShaderConstants, vr_sky_horizon)));
 
   if (p.IsReadMode())
   {
+    constants.vr_sky_horizon = {};
+    constants.vr_coverage_tint = 0.0f;
     // Fixup the current state from global GPU state
     // NOTE: This requires that all GPU memory has been loaded already.
     Dirty();

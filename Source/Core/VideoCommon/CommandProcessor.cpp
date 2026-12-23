@@ -383,6 +383,7 @@ void CommandProcessorManager::GatherPipeBursted()
   if (m_fifo.bFF_HiWatermark.load(std::memory_order_relaxed) != 0)
     m_system.GetCoreTiming().ForceExceptionCheck(0);
 
+  m_fifo_bytes_written.fetch_add(GPFifo::GATHER_PIPE_SIZE, std::memory_order_release);
   m_fifo.CPReadWriteDistance.fetch_add(GPFifo::GATHER_PIPE_SIZE, std::memory_order_seq_cst);
 
   m_system.GetFifo().RunGpu();
@@ -437,6 +438,14 @@ void CommandProcessorManager::UpdateInterruptsFromVideoBackend(u64 userdata)
 bool CommandProcessorManager::IsInterruptWaiting() const
 {
   return m_interrupt_waiting.IsSet();
+}
+
+CommandProcessorManager::DebugState CommandProcessorManager::GetDebugState() const
+{
+  return {.control = m_cp_ctrl_reg.Hex,
+          .status = m_cp_status_reg.Hex,
+          .interrupt_set = m_interrupt_set.IsSet(),
+          .interrupt_waiting = m_interrupt_waiting.IsSet()};
 }
 
 void CommandProcessorManager::SetCPStatusFromGPU()
@@ -700,8 +709,8 @@ void CommandProcessorManager::HandleUnknownOpcode(u8 cmd_byte, const u8* buffer,
     {
       advice = _trans(
           "This error is usually caused by the emulated GPU desyncing with the emulated CPU, "
-          "but your current settings make this unlikely to happen. If this error is stopping the "
-          "game from working, please report it to the developers.");
+          "but your current settings make this unlikely to happen. The error may also be caused by "
+          "a game bug.");
     }
 
     PanicAlertFmtT("GFX FIFO: Unknown Opcode ({0:#04x} @ {1}, preprocess={2}).\n"

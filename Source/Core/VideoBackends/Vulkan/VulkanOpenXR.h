@@ -106,8 +106,8 @@ public:
   static bool PreQueryVulkanExtensions(VulkanExtensionRequirements& out_requirements);
 
   // Full initialization: creates Vulkan-bound XrSession, reference space, and
-  // per-eye swapchains. If PreQueryVulkanExtensions() was called, reuses the
-  // existing VR::g_openxr; otherwise creates a new one.
+  // per-eye swapchains on the VR::g_openxr that PreQueryVulkanExtensions() published.
+  // Fails without it, and on failure leaves no VR::g_openxr behind.
   bool Initialize();
 
   // Tears down swapchains and resets g_openxr.
@@ -143,18 +143,42 @@ public:
 
   const XRVkEyeSwapchain& GetEyeSwapchain(uint32_t eye) const { return m_eye_swapchains[eye]; }
 
-  // Flat mono panel path reuses eye swapchain #0 (layered multiview is stereo-only). Acquire and
-  // release go through the base defaults; SubmitFlatFrame is overridden to submit the mono blit
-  // and advance the Vulkan frame (direct-to-HMD skips PresentBackbuffer()).
-  XrSwapchain GetFlatSwapchain() const override { return m_eye_swapchains[0].swapchain; }
-  XrSwapchain GetEyeSwapchainHandle(uint32_t eye) const override
+  // Flat panel path reuses the per-eye swapchains (layered multiview is made for
+  // StereoMode::OpenXR only). Acquire and release go through the base defaults; SubmitFlatFrame
+  // is overridden to submit the panel blits and advance the Vulkan frame (direct-to-HMD skips
+  // PresentBackbuffer()).
+  VR::FlatQuadSource GetFlatQuadSource(uint32_t eye) const override
   {
-    return m_use_layered_swapchain ? m_layered_swapchain.swapchain : m_eye_swapchains[eye].swapchain;
+    if (eye >= m_eye_swapchains.size())
+      return {};
+    const auto& sc = m_eye_swapchains[eye];
+    return {sc.swapchain, sc.width, sc.height};
   }
-  bool SubmitFlatFrame() override;
+  bool SubmitFlatFrame(bool stereo) override;
+
   bool SubmitStereoFlatFrame() override;
   bool PrepareStopConfirmationLayer(std::string_view text) override;
   XrCompositionLayerQuad* GetStopConfirmationLayer() override;
+
+  // In-game VR menu panel. The release submits the menu draws synchronously, independent of
+  // the eye images' (possibly asynchronous) frame finalization.
+  bool CreateMenuSwapchain(uint32_t width, uint32_t height) override;
+  XrSwapchain GetMenuSwapchain() const override { return m_menu_swapchain.swapchain; }
+  AbstractFramebuffer* AcquireMenuFramebuffer() override;
+  bool ReleaseMenuTexture() override;
+
+  // Live eye resolution change.
+  bool RecreateEyeSwapchains(u64 retiring_generation) override;
+  void CollectRetiredSwapchains(bool force) override;
+
+#if defined(ANDROID)
+  // Video recording into a MediaCodec input surface (see IOpenXRSwapchain).
+  bool SupportsVideoCapture() const override { return true; }
+  bool StartVideoCapture(void* native_window, uint32_t width, uint32_t height) override;
+  bool CaptureVideoFrame(AbstractTexture* eye_texture,
+                         const MathUtil::Rectangle<int>& src_rect) override;
+  void StopVideoCapture() override;
+#endif
 
 private:
   struct PendingXRFrame
@@ -179,8 +203,16 @@ private:
 
   // Allocates m_eye_swapchains and wraps images as VKTexture / VKFramebuffer.
   bool CreateSwapchains();
+  // The layered (multiview) and per-eye swapchains at the current view configuration size.
+  // Leaves whatever it created in place on failure.
+  bool CreateSwapchainSet(int64_t swapchain_format);
   bool CreateLayeredSwapchain(int64_t swapchain_format);
   bool CreateEyeSwapchains(int64_t swapchain_format);
+  // Creates one arraySize=1 color swapchain and wraps its images; with `foveate`, asks for a
+  // fragment density map and reports whether one was attached in `out_foveated`.
+  static bool CreateColorSwapchain(int64_t swapchain_format, uint32_t width, uint32_t height,
+                                   bool foveate, const char* name, XRVkEyeSwapchain* sc,
+                                   bool* out_foveated);
 
   // True when swapchains should be created with a fragment density map (VR foveation).
   static bool ShouldUseFoveation();
@@ -199,6 +231,23 @@ private:
   std::array<XRVkEyeSwapchain, 2> m_eye_swapchains{};
   XRVkLayeredSwapchain m_layered_swapchain{};
   std::unique_ptr<VulkanOpenXRConfirmationOverlay> m_stop_confirmation_overlay;
+  int64_t m_swapchain_format = 0;
+
+  XRVkEyeSwapchain m_menu_swapchain{};
+  uint32_t m_menu_image_index = 0;
+  bool m_menu_image_acquired = false;
+
+  // Eye swapchains replaced by a resolution change, kept until the compositor (swapchain
+  // generation) and the GPU (fence) are done with them.
+  struct RetiredSwapchains
+  {
+    u64 generation = 0;
+    u64 fence_counter = 0;
+    std::array<XRVkEyeSwapchain, 2> eyes;
+    XRVkLayeredSwapchain layered;
+  };
+  void DestroyRetiredSwapchains(RetiredSwapchains& retired);
+  std::vector<RetiredSwapchains> m_retired_swapchains;
 
   // Image index selected by xrAcquireSwapchainImage for the current frame.
   std::array<uint32_t, 2> m_acquired_image_index{0, 0};
@@ -220,6 +269,23 @@ private:
   // StereoScreen keeps acquired eye images until their blits finish on the GPU while the
   // Vulkan submit worker waits for the pair fence and finalizes the handoff.
   std::atomic<bool> m_stereo_finalization_in_flight{false};
+
+#if defined(ANDROID)
+  // Swapchain on the video encoder's input surface. Its present rides on the frame's command
+  // buffer submit (CommandBufferManager::SetCurrentSecondaryPresent).
+  struct VideoCaptureSurface
+  {
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+    std::vector<std::unique_ptr<VKTexture>> textures;
+    std::vector<std::unique_ptr<VKFramebuffer>> framebuffers;
+    std::vector<VkSemaphore> present_semaphores;
+    // Fence counter of the command buffer carrying the last present: one per command buffer.
+    u64 last_capture_fence_counter = 0;
+    bool failed = false;
+  };
+  VideoCaptureSurface m_video_capture;
+#endif
 };
 
 // Global Vulkan OpenXR instance — valid between VideoBackend::Initialize() and Shutdown().

@@ -62,6 +62,10 @@ static void WriteHeader(APIType api_type, ShaderCode& out)
             "  float2 clamp_tb;\n"
             "  float pixel_height;\n"
             "  float vr_scene_alpha;\n"
+            "  float vr_layer_scale;\n"
+            "  float vr_layer_offset_x;\n"
+            "  float vr_layer_offset_y;\n"
+            "  float vr_unpremultiply;\n"
             "}};\n");
 }
 
@@ -107,10 +111,12 @@ ShaderCode GeneratePixelShader(APIType api_type, const UidData* uid_data)
   out.Write("SAMPLER_BINDING(0) uniform sampler2DArray samp0;\n");
   if (uid_data->vr_passthrough)
     out.Write("SAMPLER_BINDING(1) uniform sampler2DArray samp1;\n");
+  // The right eye's layer may come from its own rectangle (vr_layer_offset, in UV).
   out.Write("uint4 SampleEFB(float3 uv, float y_offset) {{\n"
-            "  float4 tex_sample = texture(samp0, float3(uv.x, clamp(uv.y + (y_offset * "
-            "pixel_height), clamp_tb.x, clamp_tb.y), {}));\n",
-            mono_depth ? "0.0" : "uv.z");
+            "  float4 tex_sample = texture(samp0, float3(uv.x + uv.z * vr_layer_offset_x, "
+            "clamp(uv.y + (y_offset * pixel_height), clamp_tb.x, clamp_tb.y) + uv.z * "
+            "vr_layer_offset_y, {}));\n",
+            mono_depth ? "0.0" : "uv.z * vr_layer_scale");
   if (uid_data->is_depth_copy)
   {
     if (!g_backend_info.bSupportsReversedDepthRange)
@@ -249,8 +255,14 @@ ShaderCode GeneratePixelShader(APIType api_type, const UidData* uid_data)
   case EFBCopyFormat::XFB:
     if (uid_data->vr_passthrough)
     {
-      out.Write("  ocol0 = float4(float3(texcol_raw.rgb) / 255.0,\n"
-                "                 texture(samp1, v_tex0).r * vr_scene_alpha);\n");
+      // vr_unpremultiply: a game's PassthroughGlows, whose camera windows are black. The colour
+      // over the camera feed is premultiplied by the coverage there: divided back for the
+      // projection layer's unpremultiplied alpha (TextureCacheBase, VRCoverageGlow).
+      out.Write("  float3 vr_rgb = float3(texcol_raw.rgb) / 255.0;\n"
+                "  float vr_coverage = texture(samp1, v_tex0).r;\n"
+                "  if (vr_unpremultiply != 0.0 && vr_coverage > 0.0 && vr_coverage < 1.0)\n"
+                "    vr_rgb = min(vr_rgb / vr_coverage, float3(1.0, 1.0, 1.0));\n"
+                "  ocol0 = float4(vr_rgb, vr_coverage * vr_scene_alpha);\n");
     }
     else
     {

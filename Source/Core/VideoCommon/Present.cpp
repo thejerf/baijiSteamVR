@@ -3,6 +3,9 @@
 
 #include "VideoCommon/Present.h"
 
+#include <atomic>
+#include <cmath>
+
 #include "Common/ChunkFile.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
@@ -29,7 +32,13 @@
 #include <chrono>
 #include "Common/Logging/Log.h"
 #include "Common/Timer.h"
+#include "VideoCommon/VR/AgentVideoJobs.h"
+#include "VideoCommon/VR/DisplayRefresh.h"
+#include "VideoCommon/VR/FrameInterpolation.h"
 #include "VideoCommon/VR/OpenXRManager.h"
+#include "VideoCommon/VR/VRFrameRegion.h"
+#include "VideoCommon/VR/VRMenu.h"
+#include "VideoCommon/VR/VRVideoRecorder.h"
 #endif
 
 std::unique_ptr<VideoCommon::Presenter> g_presenter;
@@ -117,6 +126,18 @@ Presenter::~Presenter()
 {
   // Disable ControllerInterface's aspect ratio adjustments so mapping dialog behaves normally.
   g_controller_interface.SetAspectRatioAdjustment(1);
+
+#ifdef ENABLE_VR
+  // The menu destroys its ImGui context, which briefly switches ImGui's process-wide current
+  // context: hold the OSD's ImGui lock like every other context switch does.
+  if (m_vr_menu)
+  {
+    std::unique_lock<std::mutex> imgui_lock;
+    if (m_onscreen_ui)
+      imgui_lock = m_onscreen_ui->GetImGuiLock();
+    m_vr_menu.reset();
+  }
+#endif
 }
 
 bool Presenter::Initialize()
@@ -222,6 +243,15 @@ bool Presenter::FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_heigh
   {
     m_xfb_entry =
         g_texture_cache->GetXFBTexture(xfb_addr, fb_width, fb_height, fb_stride, &m_xfb_rect);
+  }
+  // No texture could be created for it (a lost GPU device): nothing to show, as when blanking.
+  if (fb_width != 0 && fb_height != 0 && !m_xfb_entry) [[unlikely]]
+  {
+    m_xfb_rect = MathUtil::Rectangle<int>();
+    m_last_xfb_id = std::numeric_limits<u64>::max();
+  }
+  else if (m_xfb_entry)
+  {
     m_last_xfb_id = m_xfb_entry->id;
 
     m_xfb_entry->AcquireContentLock();
@@ -253,6 +283,8 @@ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
       .present_count = m_present_count++,
       .emulated_timestamp = ticks,
       .intended_present_time = presentation_time,
+      .frame_buffer_width = fb_width,
+      .frame_buffer_height = fb_height,
   };
 
   if (is_duplicate)
@@ -272,15 +304,15 @@ void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height,
     // so just use its name directly
     if (m_xfb_entry->references.empty())
     {
-      if (!m_xfb_entry->texture_info_name.empty())
-        present_info.xfb_copy_hashes.push_back(m_xfb_entry->texture_info_name);
+      if (!m_xfb_entry->GetTextureInfoName().empty())
+        present_info.xfb_copy_hashes.push_back(m_xfb_entry->GetTextureInfoName());
     }
     else
     {
       for (const auto& reference : m_xfb_entry->references)
       {
-        if (!reference->texture_info_name.empty())
-          present_info.xfb_copy_hashes.push_back(reference->texture_info_name);
+        if (!reference->GetTextureInfoName().empty())
+          present_info.xfb_copy_hashes.push_back(reference->GetTextureInfoName());
       }
     }
   }
@@ -314,9 +346,11 @@ void Presenter::ImmediateSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_
   PresentInfo present_info{
       .frame_count = m_frame_count++,
       .present_count = m_present_count++,
-      .reason = PresentInfo::PresentReason::Immediate,
       .emulated_timestamp = ticks,
       .intended_present_time = m_next_swap_estimated_time,
+      .reason = PresentInfo::PresentReason::Immediate,
+      .frame_buffer_width = fb_width,
+      .frame_buffer_height = fb_height,
   };
 
   auto& video_events = GetVideoEvents();
@@ -472,7 +506,7 @@ Presenter::ConvertStereoRectangle(const MathUtil::Rectangle<int>& rc) const
 {
   // Resize target to half its original size
   auto draw_rc = rc;
-  if (g_ActiveConfig.stereo_mode == StereoMode::TAB)
+  if (g_ActiveConfig.stereo_mode == StereoMode::TopAndBottom)
   {
     // The height may be negative due to flipped rectangles
     int height = rc.bottom - rc.top;
@@ -489,7 +523,7 @@ Presenter::ConvertStereoRectangle(const MathUtil::Rectangle<int>& rc) const
   // Create two target rectangle offset to the sides of the backbuffer
   auto left_rc = draw_rc;
   auto right_rc = draw_rc;
-  if (g_ActiveConfig.stereo_mode == StereoMode::TAB)
+  if (g_ActiveConfig.stereo_mode == StereoMode::TopAndBottom)
   {
     left_rc.top -= m_backbuffer_height / 4;
     left_rc.bottom -= m_backbuffer_height / 4;
@@ -507,7 +541,55 @@ Presenter::ConvertStereoRectangle(const MathUtil::Rectangle<int>& rc) const
   return std::make_tuple(left_rc, right_rc);
 }
 
-float Presenter::CalculateDrawAspectRatio(bool allow_stretch) const
+MathUtil::Rectangle<int> Presenter::GetCustomCrop(const MathUtil::Rectangle<int>& rect) const
+{
+  if (!g_ActiveConfig.bCropCustom)
+    return MathUtil::Rectangle<int>(0, 0, 0, 0);
+
+  const int uncropped_source_width = rect.GetWidth();
+  const int uncropped_source_height = rect.GetHeight();
+  const int efb_scale = g_framebuffer_manager->GetEFBScale();
+
+  // Determine amount of pixels to crop from the source rect.
+  const int source_crop_left =
+      std::min(g_ActiveConfig.iCropCustomLeft * efb_scale, uncropped_source_width);
+  const int source_crop_right = std::min(g_ActiveConfig.iCropCustomRight * efb_scale,
+                                         uncropped_source_width - source_crop_left);
+  const int source_crop_top =
+      std::min(g_ActiveConfig.iCropCustomTop * efb_scale, uncropped_source_height);
+  const int source_crop_bottom = std::min(g_ActiveConfig.iCropCustomBottom * efb_scale,
+                                          uncropped_source_height - source_crop_top);
+
+  return MathUtil::Rectangle<int>(source_crop_left, source_crop_top, source_crop_right,
+                                  source_crop_bottom);
+}
+
+MathUtil::Rectangle<int> Presenter::AdjustForCustomCrop(const MathUtil::Rectangle<int>& rect) const
+{
+  const MathUtil::Rectangle<int> crop = GetCustomCrop(rect);
+  const MathUtil::Rectangle<int> cropped(rect.left + crop.left, rect.top + crop.top,
+                                         rect.right - crop.right, rect.bottom - crop.bottom);
+  return cropped;
+}
+
+float Presenter::AdjustAspectRatioForCustomCrop(float input_aspect_ratio) const
+{
+  if (!g_ActiveConfig.bCropCustom)
+    return input_aspect_ratio;
+
+  const MathUtil::Rectangle<int> rect = m_xfb_rect;
+  if (rect.GetWidth() <= 0 || rect.GetHeight() <= 0)
+    return input_aspect_ratio;
+
+  const MathUtil::Rectangle<int> cropped = AdjustForCustomCrop(rect);
+  const float relative_width_difference =
+      static_cast<float>(cropped.GetWidth()) / static_cast<float>(rect.GetWidth());
+  const float relative_height_difference =
+      static_cast<float>(cropped.GetHeight()) / static_cast<float>(rect.GetHeight());
+  return input_aspect_ratio * (relative_width_difference / relative_height_difference);
+}
+
+float Presenter::CalculateDrawAspectRatio(bool allow_stretch, bool apply_stereo_layout) const
 {
   auto aspect_mode = g_ActiveConfig.aspect_mode;
   float resulting_aspect_ratio;
@@ -525,7 +607,8 @@ float Presenter::CalculateDrawAspectRatio(bool allow_stretch) const
   {
     // The actual aspect ratio of the XFB texture is irrelevant, the VI one is the one that matters
     const auto& vi = Core::System::GetInstance().GetVideoInterface();
-    const float source_aspect_ratio = vi.GetAspectRatio();
+    const float vi_aspect_ratio = vi.GetAspectRatio();
+    const float source_aspect_ratio = AdjustAspectRatioForCustomCrop(vi_aspect_ratio);
 
     // This will scale up the source ~4:3 resolution to its equivalent ~16:9 resolution
     if (aspect_mode == AspectMode::ForceWide ||
@@ -555,15 +638,15 @@ float Presenter::CalculateDrawAspectRatio(bool allow_stretch) const
     }
   }
 
-  if (g_ActiveConfig.stereo_per_eye_resolution_full)
+  if (apply_stereo_layout && g_ActiveConfig.stereo_per_eye_resolution_full)
   {
-    if (g_ActiveConfig.stereo_mode == StereoMode::SBS)
+    if (g_ActiveConfig.stereo_mode == StereoMode::SideBySide)
     {
       // Render twice as wide if using side-by-side 3D, since the 3D will halve the horizontal
       // resolution
       resulting_aspect_ratio *= 2.0;
     }
-    else if (g_ActiveConfig.stereo_mode == StereoMode::TAB)
+    else if (g_ActiveConfig.stereo_mode == StereoMode::TopAndBottom)
     {
       // Render twice as tall if using top-and-bottom 3D, since the 3D will halve the vertical
       // resolution
@@ -619,6 +702,23 @@ void Presenter::ChangeSurface(void* new_surface_handle)
   std::lock_guard<std::mutex> lock(m_swap_mutex);
   m_new_surface_handle = new_surface_handle;
   m_surface_changed.Set();
+#ifdef ENABLE_VR
+  VR::SetRenderSurface(new_surface_handle);
+#endif
+}
+
+// Packed as width << 32 | height, so that both are always read together.
+static std::atomic<u64> s_host_surface_size{0};
+
+void Presenter::SetHostSurfaceSize(int width, int height)
+{
+  s_host_surface_size.store((u64{static_cast<u32>(width)} << 32) | static_cast<u32>(height));
+}
+
+std::pair<int, int> Presenter::GetHostSurfaceSize()
+{
+  const u64 size = s_host_surface_size.load();
+  return {static_cast<int>(size >> 32), static_cast<int>(size & 0xffffffff)};
 }
 
 void Presenter::ResizeSurface()
@@ -687,8 +787,11 @@ std::tuple<float, float> Presenter::ApplyStandardAspectCrop(float width, float h
   if (!allow_stretch && aspect_mode == AspectMode::Stretch)
     aspect_mode = AspectMode::Auto;
 
-  if (!g_ActiveConfig.bCrop || aspect_mode == AspectMode::Stretch || aspect_mode == AspectMode::Raw)
+  if (!g_ActiveConfig.bCropToAspectRatio || aspect_mode == AspectMode::Stretch ||
+      aspect_mode == AspectMode::Raw)
+  {
     return {width, height};
+  }
 
   // Force aspect ratios by cropping the image.
   const float current_aspect = width / height;
@@ -774,7 +877,7 @@ void Presenter::UpdateDrawRectangle()
   // FIXME: this breaks at very low widget sizes
   // Make ControllerInterface aware of the render window region actually being used
   // to adjust mouse cursor inputs.
-  // This also fails to acknowledge "g_ActiveConfig.bCrop".
+  // This also doesn't handle the image cropping settings.
   g_controller_interface.SetAspectRatioAdjustment(draw_aspect_ratio / win_aspect_ratio);
 
   float draw_width = draw_aspect_ratio;
@@ -814,12 +917,12 @@ void Presenter::UpdateDrawRectangle()
         FindClosestIntegerResolution(draw_width, draw_height, updated_draw_aspect_ratio);
     int_draw_width = std::get<0>(int_draw_res);
     int_draw_height = std::get<1>(int_draw_res);
-    if (!g_ActiveConfig.bCrop)
+    if (!g_ActiveConfig.bCropToAspectRatio)
     {
       if (g_ActiveConfig.aspect_mode != AspectMode::Stretch)
       {
-        TryToSnapToXFBSize(int_draw_width, int_draw_height, m_xfb_rect.GetWidth(),
-                           m_xfb_rect.GetHeight());
+        const MathUtil::Rectangle<int> rect = AdjustForCustomCrop(m_xfb_rect);
+        TryToSnapToXFBSize(int_draw_width, int_draw_height, rect.GetWidth(), rect.GetHeight());
       }
       // We can't draw something bigger than the window, it will crop
       int_draw_width = std::min(int_draw_width, static_cast<int>(win_width));
@@ -828,8 +931,9 @@ void Presenter::UpdateDrawRectangle()
   }
   else
   {
-    int_draw_width = m_xfb_rect.GetWidth();
-    int_draw_height = m_xfb_rect.GetHeight();
+    const MathUtil::Rectangle<int> rect = AdjustForCustomCrop(m_xfb_rect);
+    int_draw_width = rect.GetWidth();
+    int_draw_height = rect.GetHeight();
   }
 
   m_target_rectangle.left = static_cast<int>(std::round(win_width / 2.0 - int_draw_width / 2.0));
@@ -871,7 +975,7 @@ std::tuple<int, int> Presenter::CalculateOutputDimensions(int width, int height,
   if (!allow_stretch && aspect_mode == AspectMode::Stretch)
     aspect_mode = AspectMode::Auto;
 
-  if (!g_ActiveConfig.bCrop && aspect_mode != AspectMode::Stretch)
+  if (!g_ActiveConfig.bCropToAspectRatio && aspect_mode != AspectMode::Stretch)
   {
     // Find the closest integer resolution for the aspect ratio,
     // this avoids a small black line from being drawn on one of the four edges
@@ -920,11 +1024,11 @@ bool Presenter::StartOpenXRFrameNow(double* wait_frame_ms, double* locate_views_
         std::chrono::duration<double, std::milli>(wait_begin_end - wait_begin_start).count();
   }
 
-  if (do_locate_views && VR::g_openxr->ShouldRender())
+  // A failed locate keeps the previous poses. It must not fail the frame: xrBeginFrame has
+  // already succeeded, and the caller only ends frames this function reports as started.
+  const auto locate_start = std::chrono::high_resolution_clock::now();
+  if (do_locate_views && VR::g_openxr->ShouldRender() && VR::g_openxr->LocateViews())
   {
-    const auto locate_start = std::chrono::high_resolution_clock::now();
-    if (!VR::g_openxr->LocateViews())
-      return false;
     const auto locate_end = std::chrono::high_resolution_clock::now();
     if (locate_views_ms)
     {
@@ -1019,7 +1123,8 @@ void Presenter::BlitCurrentSourceToOpenXREyes(const AbstractTexture* source_text
   {
     return;
   }
-  if (source_texture->GetLayers() < 2)
+  const bool mono_source = source_texture->GetLayers() < 2;
+  if (mono_source && !IsOpenXRStereoScreen())
     return;
 
   VR::IOpenXRSwapchain* sc = VR::g_openxr->GetSwapchain();
@@ -1066,7 +1171,10 @@ void Presenter::BlitCurrentSourceToOpenXREyes(const AbstractTexture* source_text
       g_gfx->SetAndClearFramebuffer(layered_fb, {0.f, 0.f, 0.f, clear_alpha});
       if (m_post_processor->BlitFromTextureLayered(eye_rect, source_rc, source_texture))
       {
+        // Layer 0 is the left eye; the image is still ours until the release below.
+        VR::VideoRecorder::Get().OnEyeRendered(*sc, layered_fb->GetColorAttachment(), eye_rect);
         sc->ReleaseLayeredTexture();
+        m_openxr_eyes_rendered = true;
         restore_post_process_state();
         return;
       }
@@ -1083,6 +1191,7 @@ void Presenter::BlitCurrentSourceToOpenXREyes(const AbstractTexture* source_text
     }
   }
 
+  u32 eyes_rendered = 0;
   for (uint32_t eye = 0; eye < 2; ++eye)
   {
     AbstractFramebuffer* eye_fb = sc->AcquireEyeFramebuffer(eye);
@@ -1092,9 +1201,14 @@ void Presenter::BlitCurrentSourceToOpenXREyes(const AbstractTexture* source_text
     // Replay submits must also populate the acquired OpenXR image; binding it without a blit can
     // leak stale swapchain contents from an older frame.
     g_gfx->SetAndClearFramebuffer(eye_fb, {0.f, 0.f, 0.f, clear_alpha});
-    m_post_processor->BlitFromTexture(eye_rect, source_rc, source_texture, static_cast<int>(eye));
+    m_post_processor->BlitFromTexture(eye_rect, source_rc, source_texture,
+                                      mono_source ? 0 : static_cast<int>(eye));
+    if (eye == 0)
+      VR::VideoRecorder::Get().OnEyeRendered(*sc, eye_fb->GetColorAttachment(), eye_rect);
     sc->ReleaseEyeTexture(eye);
+    ++eyes_rendered;
   }
+  m_openxr_eyes_rendered = eyes_rendered == 2;
 
   restore_post_process_state();
 }
@@ -1108,7 +1222,7 @@ bool Presenter::IsOpenXRFlat() const
 bool Presenter::IsOpenXRStereoScreen() const
 {
   return VR::g_openxr && g_ActiveConfig.vr_stereo_screen &&
-         g_ActiveConfig.stereo_mode == StereoMode::SBS;
+         g_ActiveConfig.stereo_mode == StereoMode::SideBySide;
 }
 
 void Presenter::BlitCurrentSourceToOpenXRFlat(const AbstractTexture* source_texture,
@@ -1121,27 +1235,99 @@ void Presenter::BlitCurrentSourceToOpenXRFlat(const AbstractTexture* source_text
   }
 
   VR::IOpenXRSwapchain* sc = VR::g_openxr->GetSwapchain();
-  AbstractFramebuffer* flat_fb = sc->AcquireFlatFramebuffer();
-  if (!flat_fb)
-    return;
-
   AbstractFramebuffer* saved_fb = g_gfx->GetCurrentFramebuffer();
 
-  // The game aspect drives the world size of the quad; the mono frame is stretched to fill the
-  // (roughly square) eye-0 image, and the non-square quad undoes the stretch.
-  const int src_w = source_rc.GetWidth();
-  const int src_h = source_rc.GetHeight();
-  if (src_w > 0 && src_h > 0)
-    VR::g_openxr->SetFlatScreenAspect(static_cast<float>(src_w) / static_cast<float>(src_h));
+  // The panel takes the aspect the desktop window would use: the VI picture aspect, widescreen
+  // detection (Wii: the console's screen setting; GameCube: the anamorphic-projection
+  // heuristic), the Aspect Ratio setting and custom crop. Stretch means Auto here, and a
+  // side-by-side window layout does not widen the panel. The frame is stretched over the whole
+  // (roughly square) eye image, and the quad's world size undoes the stretch.
+  const float aspect = CalculateDrawAspectRatio(/*allow_stretch=*/false,
+                                                /*apply_stereo_layout=*/false);
+  if (std::isfinite(aspect) && aspect > 0.0f)
+    VR::g_openxr->SetFlatScreenAspect(aspect);
 
-  const MathUtil::Rectangle<int> flat_rect{
-      0, 0, static_cast<int>(sc->GetEyeWidth()), static_cast<int>(sc->GetEyeHeight())};
-  g_gfx->SetAndClearFramebuffer(flat_fb, {0.f, 0.f, 0.f, 1.f});
-  m_post_processor->BlitFromTexture(flat_rect, source_rc, source_texture, 0);
-  sc->ReleaseFlatTexture();
+  // Dolphin's stereoscopy renders one XFB layer per eye (Swap Eyes is already applied in the
+  // layers): each goes to its own eye swapchain, shown by that eye's quad. Mono uses eye 0 only.
+  const MathUtil::Rectangle<int> cropped_source_rc = AdjustForCustomCrop(source_rc);
+  const u32 eye_count =
+      (g_ActiveConfig.stereo_mode != StereoMode::Off && source_texture->GetLayers() > 1) ? 2 : 1;
+  u32 eyes_rendered = 0;
+  for (u32 eye = 0; eye < eye_count; ++eye)
+  {
+    AbstractFramebuffer* flat_fb = sc->AcquireFlatFramebuffer(eye);
+    if (!flat_fb)
+      break;
+    const MathUtil::Rectangle<int> flat_rect{0, 0, static_cast<int>(flat_fb->GetWidth()),
+                                             static_cast<int>(flat_fb->GetHeight())};
+    g_gfx->SetAndClearFramebuffer(flat_fb, {0.f, 0.f, 0.f, 1.f});
+    m_post_processor->BlitFromTexture(flat_rect, cropped_source_rc, source_texture,
+                                      static_cast<int>(eye));
+    sc->ReleaseFlatTexture(eye);
+    ++eyes_rendered;
+  }
+  // A right image that could not be rendered leaves the left one on a quad both eyes see.
+  if (eyes_rendered > 0)
+  {
+    m_openxr_flat_stereo = eyes_rendered == 2;
+    VR::g_openxr->NoteFlatImagesRendered();
+  }
 
   if (saved_fb)
     g_gfx->SetFramebuffer(saved_fb);
+}
+
+bool Presenter::SubmitOpenXRReplayFrame(const AbstractTexture* source_texture,
+                                        const MathUtil::Rectangle<int>& source_rc,
+                                        const std::array<VR::XREyeView, 2>& views)
+{
+  if (!VR::g_openxr || !VR::g_openxr->IsFrameThreadActive())
+    return false;
+  VR::IOpenXRSwapchain* sc = VR::g_openxr->GetSwapchain();
+  if (!sc)
+    return false;
+
+  // As SubmitOpenXRFrameFromCurrentSource: the image release and the pose publish are one unit
+  // for the pacing thread.
+  VR::OpenXRManager::ScopedVideoFrameHandoff handoff(VR::g_openxr.get());
+  const bool native_eyes_rendered = std::exchange(m_openxr_eyes_rendered, false);
+  BlitCurrentSourceToOpenXREyes(source_texture, source_rc);
+  const bool rendered = m_openxr_eyes_rendered;
+  m_openxr_eyes_rendered = native_eyes_rendered;
+  if (!rendered)
+    return false;
+
+  // The views the replay was drawn from go with its image (never a fresher pose).
+  VR::g_openxr->SetReplaySubmitViews(&views);
+  sc->SubmitFrame();
+  VR::g_openxr->SetReplaySubmitViews(nullptr);
+  return true;
+}
+
+bool Presenter::PresentFrameInterpolationReplay(const AbstractTexture* source_texture,
+                                                const MathUtil::Rectangle<int>& source_rc)
+{
+  if (g_gfx->IsHeadless() || !g_gfx->SupportsUtilityDrawing() || !source_texture)
+    return false;
+  if (!g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}}))
+    return false;
+  MathUtil::Rectangle<int> target_rc = GetTargetRectangle();
+  MathUtil::Rectangle<int> render_source_rc = AdjustForCustomCrop(source_rc);
+  AdjustRectanglesToFitBounds(&target_rc, &render_source_rc, m_backbuffer_width,
+                              m_backbuffer_height);
+  RenderXFBToScreen(target_rc, source_texture, render_source_rc);
+  if (m_onscreen_ui)
+  {
+    m_onscreen_ui->Finalize();
+    m_onscreen_ui->DrawImGui();
+  }
+  {
+    std::lock_guard<std::mutex> guard(m_swap_mutex);
+    g_gfx->PresentBackbuffer();
+  }
+  if (m_onscreen_ui)
+    m_onscreen_ui->BeginImGuiFrame(m_backbuffer_width, m_backbuffer_height);
+  return true;
 }
 
 bool Presenter::SubmitOpenXRFrameFromCurrentSource(const AbstractTexture* source_texture,
@@ -1165,14 +1351,30 @@ bool Presenter::SubmitOpenXRFrameFromCurrentSource(const AbstractTexture* source
       // only mirrors to the desktop window, and on Quest the direct-to-HMD branch skips the
       // stereo eye blit for flat mode.
       BlitCurrentSourceToOpenXRFlat(source_texture, source_rc);
-      return sc->SubmitFlatFrame();
+      return sc->SubmitFlatFrame(m_openxr_flat_stereo);
+    }
+
+    // A mono frame in a VR stereo session: one layer makes no eye images. A game composes such
+    // frames in RAM (Rogue Leader's title screen and pause menu, FMVs the CPU writes to the XFB),
+    // so show it on the flat panel as the flat screen does, once the game has presented mono
+    // frames in a row (m_openxr_mono_frames), and the first two-layer frames after them, which
+    // were drawn for the panel (m_openxr_panel_exit_frames). The pacing thread shows the panel
+    // until the next stereo frame publishes a projection layer again.
+    if (source_texture && !IsOpenXRStereoScreen() && m_openxr_mono_frames >= m_openxr_mono_frames_needed &&
+        sc->SupportsFlatScreen())
+    {
+      BlitCurrentSourceToOpenXRFlat(source_texture, source_rc);
+      return sc->SubmitFlatFrame(/*stereo=*/false);
     }
 
     if (IsOpenXRStereoScreen())
     {
       // Classic SBS stereo: layer 0 is left eye, layer 1 is right eye. Blit each layer into the
       // corresponding OpenXR eye swapchain and submit as two quad layers at the virtual screen pose.
+      // A one-layer frame (an XFB the game composed in RAM) shows the same picture to both eyes.
       BlitCurrentSourceToOpenXREyes(source_texture, source_rc);
+      if (m_openxr_eyes_rendered)
+        VR::g_openxr->NoteFlatImagesRendered();
       const int src_w = source_rc.GetWidth();
       const int src_h = source_rc.GetHeight();
       if (src_w > 0 && src_h > 0)
@@ -1182,6 +1384,10 @@ bool Presenter::SubmitOpenXRFrameFromCurrentSource(const AbstractTexture* source
 
     if (blit_source)
       BlitCurrentSourceToOpenXREyes(source_texture, source_rc);
+    // Nothing rendered (see m_openxr_eyes_rendered): the pacing thread keeps showing the last
+    // frame. The legacy flow submits as before, since its begun frame must end here.
+    if (!m_openxr_eyes_rendered && VR::g_openxr->IsFrameThreadActive())
+      return true;
     return sc->SubmitFrame();
   }
 
@@ -1211,8 +1417,8 @@ void Presenter::RenderXFBToScreen(const MathUtil::Rectangle<int>& target_rc,
 
     g_gfx->SelectMainBuffer();
   }
-  else if (g_ActiveConfig.stereo_mode == StereoMode::SBS ||
-           g_ActiveConfig.stereo_mode == StereoMode::TAB)
+  else if (g_ActiveConfig.stereo_mode == StereoMode::SideBySide ||
+           g_ActiveConfig.stereo_mode == StereoMode::TopAndBottom)
   {
     const auto [left_rc, right_rc] = ConvertStereoRectangle(target_rc);
 
@@ -1258,12 +1464,25 @@ void Presenter::RenderXFBToScreen(const MathUtil::Rectangle<int>& target_rc,
   }
 }
 
+void Presenter::PresentWhilePaused()
+{
+  // A screenshot is normally taken from the next frame shown; while paused that is this one.
+  // Frame dumps (videos) are left alone: they would record the paused frame over and over.
+  if (g_frame_dumper->IsScreenshotRequested() && !g_frame_dumper->IsDumpingFrames())
+    ProcessFrameDumping(m_last_xfb_ticks);
+  Present();
+}
+
 void Presenter::Present(PresentInfo* present_info)
 {
   std::lock_guard present_lock(m_present_mutex);
   m_present_count++;
 
 #ifdef ENABLE_VR
+  // Agent server work that needs the video thread (screenshots, override tables, draw capture).
+  // One atomic load when there is none.
+  VR::AgentVideoJobs::Drain();
+
   // When a VR session is active, Present() must still run even with a headless backend:
   // it performs the eye blits and hands the frame off to the OpenXR pacing thread.
   const bool xr_headless_present = g_ActiveConfig.VRSessionActive();
@@ -1281,11 +1500,12 @@ void Presenter::Present(PresentInfo* present_info)
     // So just show the XFB
     if (m_xfb_entry)
     {
-      g_gfx->ShowImage(m_xfb_entry->texture.get(), m_xfb_rect);
+      const MathUtil::Rectangle<int> rect = AdjustForCustomCrop(m_xfb_rect);
+      g_gfx->ShowImage(m_xfb_entry->texture.get(), rect);
 
       // Update the window size based on the frame that was just rendered.
       // Due to depending on guest state, we need to call this every frame.
-      SetSuggestedWindowSize(m_xfb_rect.GetWidth(), m_xfb_rect.GetHeight());
+      SetSuggestedWindowSize(rect.GetWidth(), rect.GetHeight());
     }
     return;
   }
@@ -1298,6 +1518,23 @@ void Presenter::Present(PresentInfo* present_info)
   UpdateDrawRectangle();
 
 #ifdef ENABLE_VR
+  // Frame interpolation on a monitor: the replays present the window at the chosen rate.
+  if (VR::FrameInterpolation::ReplacesWindowPresent())
+  {
+    if (m_xfb_entry)
+    {
+      const MathUtil::Rectangle<int> rect = AdjustForCustomCrop(m_xfb_rect);
+      SetSuggestedWindowSize(rect.GetWidth(), rect.GetHeight());
+    }
+    // The replays show the frame from now on (the on-screen display's frame offset).
+    if (present_info != nullptr)
+    {
+      present_info->actual_present_time = Clock::now();
+      present_info->present_time_accuracy = PresentInfo::PresentTimeAccuracy::PresentInProgress;
+    }
+    return;
+  }
+
   // OpenXR frame lifecycle.
   //
   // Pacing thread active (default): the thread owns WaitFrame/BeginFrame/EndFrame and
@@ -1308,10 +1545,23 @@ void Presenter::Present(PresentInfo* present_info)
   // Present(N-1) so BeginFrame→EndFrame brackets the full game render time; the blits
   // and EndFrame run inline here.
 #if defined(ANDROID)
-  const bool openxr_direct_to_hmd = g_ActiveConfig.VRSessionActive() &&
-                                    VR::g_openxr && g_ActiveConfig.vr_android_direct_to_hmd;
+  // Direct-to-HMD skips the Android window, which sits under the XR compositor and is never
+  // seen. On Vulkan the window present is also what advances the backend's frame resources, so
+  // the window is only skipped while an XR session and swapchain take the frame (the OpenXR
+  // submit then advances them instead); otherwise it is still presented, without content. GL
+  // runs on a headless context here and keeps skipping it unconditionally.
+  const bool openxr_direct_configured =
+      g_ActiveConfig.VRSessionActive() && VR::g_openxr && g_ActiveConfig.vr_android_direct_to_hmd;
+  const bool openxr_direct_to_hmd =
+      openxr_direct_configured &&
+      (g_backend_info.api_type != APIType::Vulkan ||
+       (VR::g_openxr->IsSessionRunning() && VR::g_openxr->GetSwapchain() != nullptr));
+  const bool android_window_hidden = openxr_direct_configured;
+  if (VR::g_openxr)
+    VR::g_openxr->SetDirectPresentActive(openxr_direct_to_hmd);
 #else
   constexpr bool openxr_direct_to_hmd = false;
+  constexpr bool android_window_hidden = false;
 #endif
   bool vr_frame_started = false;
   if (g_ActiveConfig.VRSessionActive() && VR::g_openxr)
@@ -1331,6 +1581,8 @@ void Presenter::Present(PresentInfo* present_info)
     }
   }
 
+  m_openxr_eyes_rendered = false;
+
   // VI duplicate presents re-show an XFB the pacing thread is already heartbeating
   // with its stamped pose; re-blitting and re-publishing the identical content only
   // adds GPU work and reopens pose/content pairing races. The legacy (inline) flow
@@ -1339,21 +1591,96 @@ void Presenter::Present(PresentInfo* present_info)
       vr_frame_started && present_info != nullptr &&
       present_info->reason == PresentInfo::PresentReason::VideoInterfaceDuplicate &&
       VR::g_openxr && VR::g_openxr->IsFrameThreadActive();
+
+  // Mono XFB in a VR stereo session (see SubmitOpenXRFrameFromCurrentSource): count the new
+  // frames in a row the game presents one for, and place the panel in front of the head when
+  // such a stretch starts, as a pause menu would.
+  if (vr_frame_started && present_info != nullptr && m_xfb_entry && !IsOpenXRFlat() &&
+      !IsOpenXRStereoScreen() && present_info->reason != PresentInfo::PresentReason::VideoInterfaceDuplicate)
+  {
+    const bool panel = m_openxr_mono_frames >= m_openxr_mono_frames_needed;
+    if (m_xfb_entry->texture->GetLayers() >= 2)
+    {
+      // Back to two-layer frames: the draws are projected for the headset again from now on.
+      if (VR::IsVRNativeFrames())
+      {
+        VR::SetVRNativeFrames(false);
+        VR::FrameInterpolation::DropFrames("the frames go back from the flat panel to stereo");
+      }
+      if (panel && ++m_openxr_panel_exit_frames <= OPENXR_PANEL_EXIT_FRAMES)
+      {
+        // Drawn for the panel: shown there.
+      }
+      else
+      {
+        if (panel)
+          INFO_LOG_FMT(OPENXR,
+                       "OpenXR: two-layer frames again, back from the flat panel to stereo.");
+        m_openxr_mono_frames = 0;
+        m_openxr_mono_frames_needed = OPENXR_MONO_PANEL_FRAMES;
+        m_openxr_panel_exit_frames = 0;
+      }
+    }
+    else if (!panel)
+    {
+      if (++m_openxr_mono_frames == m_openxr_mono_frames_needed && VR::g_openxr)
+      {
+        INFO_LOG_FMT(OPENXR, "OpenXR: the game presents mono frames (an XFB composed in RAM): "
+                             "showing them on the flat panel, drawn as the console draws them.");
+        VR::g_openxr->ReanchorFlatScreen();
+        VR::SetVRNativeFrames(true);
+        VR::FrameInterpolation::DropFrames("the frames go to the flat panel");
+      }
+    }
+    else
+    {
+      // Mono again while leaving the panel.
+      m_openxr_panel_exit_frames = 0;
+      if (!VR::IsVRNativeFrames())
+      {
+        VR::SetVRNativeFrames(true);
+        VR::FrameInterpolation::DropFrames("the frames go to the flat panel");
+      }
+    }
+  }
 #endif
 #ifndef ENABLE_VR
   constexpr bool openxr_direct_to_hmd = false;
+  constexpr bool android_window_hidden = false;
 #endif
 
   g_gfx->BeginUtilityDrawing();
+#ifdef ENABLE_VR
+  // Swapchains are only swapped at a present that publishes a new frame, so the frame rendered
+  // into the new ones reaches the pacing thread right away.
+  if (vr_frame_started && !vr_skip_duplicate_publish && m_xfb_entry)
+  {
+    UpdateOpenXRSwapchainMode();
+    UpdateEyeResolutionScale();
+  }
+  if (VR::g_openxr && VR::g_openxr->GetSwapchain())
+    VR::g_openxr->GetSwapchain()->CollectRetiredSwapchains(false);
+
+  // In-game VR menu: drawn into its own OpenXR swapchain and composited as a quad layer over
+  // whatever frame the headset shows.
+  if (vr_frame_started)
+  {
+    if (!m_vr_menu)
+      m_vr_menu = std::make_unique<VR::VRMenu>();
+    m_vr_menu->OnPresent(m_onscreen_ui.get());
+  }
+#endif
   const bool backbuffer_bound =
       !openxr_direct_to_hmd && g_gfx->BindBackbuffer({{0.0f, 0.0f, 0.0f, 1.0f}});
+  // A hidden window is still bound and presented (see above), but nothing is drawn into it.
+  const bool draw_window_content = backbuffer_bound && !android_window_hidden;
 
   // Render the XFB to the screen.
-  if (backbuffer_bound && m_xfb_entry)
+  if (draw_window_content && m_xfb_entry)
   {
     // Adjust the source rectangle instead of using an oversized viewport to render the XFB.
-    auto render_target_rc = GetTargetRectangle();
-    auto render_source_rc = m_xfb_rect;
+    MathUtil::Rectangle<int> render_target_rc = GetTargetRectangle();
+    MathUtil::Rectangle<int> render_source_rc = AdjustForCustomCrop(m_xfb_rect);
     AdjustRectanglesToFitBounds(&render_target_rc, &render_source_rc, m_backbuffer_width,
                                 m_backbuffer_height);
     RenderXFBToScreen(render_target_rc, m_xfb_entry->texture.get(), render_source_rc);
@@ -1375,7 +1702,7 @@ void Presenter::Present(PresentInfo* present_info)
   if (m_onscreen_ui)
   {
     m_onscreen_ui->Finalize();
-    if (backbuffer_bound)
+    if (draw_window_content)
       m_onscreen_ui->DrawImGui();
   }
 
@@ -1383,11 +1710,15 @@ void Presenter::Present(PresentInfo* present_info)
   {
     std::lock_guard<std::mutex> guard(m_swap_mutex);
 
-    if (present_info != nullptr && !g_ActiveConfig.VRSessionActive())
+    if (present_info != nullptr)
     {
-      const auto present_time = GetUpdatedPresentationTime(present_info->intended_present_time);
+      // An OpenXR session is paced by the runtime: no wait for the presentation time.
+      if (!g_ActiveConfig.VRSessionActive())
+      {
+        const auto present_time = GetUpdatedPresentationTime(present_info->intended_present_time);
 
-      Core::System::GetInstance().GetCoreTiming().SleepUntil(present_time);
+        Core::System::GetInstance().GetCoreTiming().SleepUntil(present_time);
+      }
 
       // Perhaps in the future a more accurate time can be acquired from the various backends.
       present_info->actual_present_time = Clock::now();
@@ -1401,7 +1732,9 @@ void Presenter::Present(PresentInfo* present_info)
 #ifdef ENABLE_VR
   if (vr_frame_started)
   {
-    if (!vr_skip_duplicate_publish)
+    // VR frame interpolation: the headset shows replays of the sealed game frame, drawn for each
+    // headset frame. Everything else this present does (window, OSD, VR menu) stays.
+    if (!vr_skip_duplicate_publish && !VR::FrameInterpolation::ReplacesNativePublish())
     {
       // Pacing thread active: the eye blit was deferred from RenderXFBToScreen to here so
       // its swapchain release sits right next to the pose publish (both inside the handoff
@@ -1421,7 +1754,8 @@ void Presenter::Present(PresentInfo* present_info)
   {
     // Update the window size based on the frame that was just rendered.
     // Due to depending on guest state, we need to call this every frame.
-    SetSuggestedWindowSize(m_xfb_rect.GetWidth(), m_xfb_rect.GetHeight());
+    const MathUtil::Rectangle<int> rect = AdjustForCustomCrop(m_xfb_rect);
+    SetSuggestedWindowSize(rect.GetWidth(), rect.GetHeight());
   }
 
   if (m_onscreen_ui)
@@ -1435,6 +1769,67 @@ void Presenter::Present(PresentInfo* present_info)
   PrepareNextOpenXRFrame();
 #endif
 }
+
+#ifdef ENABLE_VR
+void Presenter::UpdateOpenXRSwapchainMode()
+{
+  VR::OpenXRManager* manager = VR::g_openxr.get();
+  if (!manager || !manager->GetSwapchain())
+    return;
+
+  VR::IOpenXRSwapchain* swapchain = manager->GetSwapchain();
+  const bool was_foveated = swapchain->HasFoveatedFramebuffers();
+  const u64 generation = manager->GetSwapchainGeneration();
+  if (!manager->UpdateSwapchainMode(IsOpenXRFlat()) ||
+      manager->GetSwapchainGeneration() == generation)
+  {
+    return;
+  }
+
+  // The flat panel decides mono or stereo again from its first blit into the new images.
+  m_openxr_flat_stereo = false;
+  if (m_post_processor && swapchain->HasFoveatedFramebuffers() != was_foveated)
+  {
+    // The eye blit pipelines are compiled against (non-)foveated render passes.
+    g_gfx->WaitForGPUIdle();
+    m_post_processor->RecompilePipeline();
+  }
+}
+
+void Presenter::UpdateEyeResolutionScale()
+{
+  VR::OpenXRManager* manager = VR::g_openxr.get();
+  VR::IOpenXRSwapchain* swapchain = manager->GetSwapchain();
+  const float wanted = g_ActiveConfig.vr_resolution_scale;
+  if (std::abs(wanted - manager->GetEyeResolutionScale()) < 0.001f ||
+      std::abs(wanted - manager->GetFailedEyeResolutionScale()) < 0.001f)
+  {
+    m_pending_eye_resolution_scale = 0.0f;
+    return;
+  }
+
+  const u64 now_us = Common::Timer::NowUs();
+  if (wanted != m_pending_eye_resolution_scale)
+  {
+    m_pending_eye_resolution_scale = wanted;
+    m_pending_eye_resolution_since_us = now_us;
+    return;
+  }
+  constexpr u64 SETTLE_TIME_US = 300'000;
+  if (now_us - m_pending_eye_resolution_since_us < SETTLE_TIME_US)
+    return;
+  m_pending_eye_resolution_scale = 0.0f;
+
+  const bool was_foveated = swapchain->HasFoveatedFramebuffers();
+  if (manager->ChangeEyeResolutionScale(wanted) && m_post_processor &&
+      swapchain->HasFoveatedFramebuffers() != was_foveated)
+  {
+    // The eye blit pipelines are compiled against (non-)foveated render passes.
+    g_gfx->WaitForGPUIdle();
+    m_post_processor->RecompilePipeline();
+  }
+}
+#endif
 
 TimePoint Presenter::GetUpdatedPresentationTime(TimePoint intended_presentation_time)
 {
@@ -1500,6 +1895,14 @@ void Presenter::DoState(PointerWrap& p)
   // If we're loading and there is a last XFB, re-display it.
   if (p.IsReadMode() && m_last_xfb_stride != 0)
   {
+#ifdef ENABLE_VR
+    // The XFBs a load rebuilds from RAM are mono: start the mono-frame count over, with the longer
+    // run a load needs before a VR stereo session switches to the flat panel.
+    m_openxr_mono_frames = 0;
+    m_openxr_mono_frames_needed = OPENXR_MONO_PANEL_FRAMES_AFTER_LOAD;
+    m_openxr_panel_exit_frames = 0;
+    VR::SetVRNativeFrames(false);
+#endif
     // This technically counts as the end of the frame
     GetVideoEvents().after_frame_event.Trigger(Core::System::GetInstance());
 

@@ -8,8 +8,8 @@ export XR_RUNTIME_JSON="${XR_RUNTIME_JSON:-/opt/steamvr/steamxr_linuxarm64.json}
 export LD_LIBRARY_PATH="$BAIJI_ROOT/lib/baiji"
 export QT_PLUGIN_PATH="$BAIJI_ROOT/lib/baiji/plugins"
 export QT_QPA_PLATFORM_PLUGIN_PATH="$BAIJI_ROOT/lib/baiji/plugins/platforms"
-export QT_QPA_PLATFORM=xcb
-unset WAYLAND_DISPLAY
+# Baiji uses native Wayland when WAYLAND_DISPLAY is set and falls back to X11 (DISPLAY above).
+# To force X11, start it with QT_QPA_PLATFORM=xcb.
 
 for auth in /run/user/1000/nested_plasma/xauth_*; do
   if [[ -f "$auth" ]]; then

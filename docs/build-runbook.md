@@ -94,9 +94,14 @@ ssh frame 'BAIJI_DISPLAY=:0 "$HOME/baiji/bin/baiji-vr"'
 ```
 
 The launcher preserves the Steam-provided `DISPLAY` (defaulting to `:2` for a direct
-nested-desktop launch), uses Qt's XCB platform plugin from Baiji's private library
+nested-desktop launch), uses the Qt platform plugins from Baiji's private library
 directory, selects `/opt/steamvr/steamxr_linuxarm64.json`, and writes launcher logs
 under `~/.local/share/baiji/Logs/`.
+
+Baiji opens as a native Wayland client when `WAYLAND_DISPLAY` is set, which is the case for
+programs started from the KDE desktop, and as an X11 client otherwise, which includes game
+mode and the SSH command above. For a Wayland launch over SSH, pass the desktop's
+`WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`. Set `QT_QPA_PLATFORM=xcb` to force X11.
 
 ## Steam Frame development access
 
@@ -122,6 +127,10 @@ performance overlays, and core-dump debugging:
   read-only SDK mount, which Podman/runc cannot create on some systems.
 - Debug symbols are off by default. Prefix the build command with `DEBUG_SYMBOLS=1` to
   include them in both Baiji and the bundled libevdev build.
+- OpenXR 1.1.57 and fmt 12.0.0 are used unpatched since the DolphinXR v0.6.5 merge.
+- Emulator data now installs to `share/baiji/Sys` (it was `share/baiji/sys`). A Frame that had an
+  older build keeps the unused lowercase folder, because deployment removes nothing. The older
+  `baiji-known-good` binary still reads it, so leave it in place.
 - `scripts/fix-submodules.sh` is for a fresh checkout only. Review its actions before
   running it, especially when any submodule worktree is modified.
 - Preserve local changes in OpenXR, Qt, and fmt submodules; do not reset them.

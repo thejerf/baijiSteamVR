@@ -48,11 +48,15 @@ object QuestVrSettings {
 
     fun forcedVbiFrequencySetting(): AbstractIntSetting = ForcedVbiFrequencySetting
 
+    // Off by default, as on PC (GFX_VR_EAGER_HEARTBEAT).
     fun eagerHeartbeatSetting() = vrBooleanSetting("EagerHeartbeat", false)
 
     fun referenceSpaceModeSetting() = vrIntSetting("ReferenceSpaceMode", 0)
 
     fun trackingModeSetting() = vrIntSetting("TrackingMode", 0)
+
+    // Controller button that opens the in-game VR menu (VRMenuToggleButton; 1 = left stick click).
+    fun menuToggleButtonSetting() = vrIntSetting("MenuToggleButton", 1)
 
     fun unitsPerMeterSetting(): AbstractFloatSetting = FloatSetting.GFX_VR_UNITS_PER_METER
 
@@ -70,11 +74,13 @@ object QuestVrSettings {
 
     fun enableCameraAnchorSetting() = vrBooleanSetting("EnableCameraAnchor", false)
 
-    fun cameraAnchorSmoothingSetting() = vrFloatSetting("CameraAnchorSmoothing", 0.85f)
+    fun cameraAnchorSmoothingSetting() = vrFloatSetting("CameraAnchorSmoothing", 0.0f)
 
     fun enableControllerAnchorSetting() = vrBooleanSetting("EnableControllerAnchor", false)
 
     fun detectSkyboxSetting() = vrBooleanSetting("DetectSkybox", false)
+
+    fun skipBackgroundFillSetting() = vrBooleanSetting("SkipBackgroundFill", false)
 
     fun passthroughSetting() = vrBooleanSetting("Passthrough", false)
 
@@ -83,6 +89,8 @@ object QuestVrSettings {
 
     fun passthroughRemoveBlackClearsSetting() =
         vrBooleanSetting("PassthroughRemoveBlackEFBClears", true)
+
+    fun passthroughSkySetting() = vrBooleanSetting("PassthroughSky", false)
 
     fun passthroughSceneOpacitySetting() = vrFloatSetting("PassthroughSceneOpacity", 1.0f)
 
@@ -109,6 +117,14 @@ object QuestVrSettings {
     // The PC VRPane exposes one checkbox that drives both the Vulkan and the D3D palette key.
     fun layeredPaletteConversionSetting(): AbstractBooleanSetting = LayeredPaletteConversionSetting
 
+    // The agent server (Core/AgentServer): an MCP endpoint on 127.0.0.1 for AI agents, reached from
+    // a PC with adb forward. The port and token are plain [VR] keys that C++ parses.
+    fun agentServerSetting() = vrBooleanSetting("AgentServer", false)
+
+    fun agentServerPortSetting() = AdHocStringSetting(Settings.FILE_GFX, VR_SECTION, "AgentServerPort", "7311")
+
+    fun agentServerTokenSetting() = AdHocStringSetting(Settings.FILE_GFX, VR_SECTION, "AgentServerToken", "")
+
     fun useVulkanMultiviewSetting() = vrBooleanSetting("UseVulkanMultiview", true)
 
     fun androidDirectToHmdSetting() = vrBooleanSetting("AndroidDirectToHMD", true)
@@ -127,7 +143,7 @@ object QuestVrSettings {
 
     fun virtualScreenSetting() = vrBooleanSetting("VirtualScreen", false)
 
-    fun screenDistanceSetting() = vrFloatSetting("ScreenDistance", 1.5f)
+    fun screenDistanceSetting() = vrFloatSetting("ScreenDistance", 2.0f)
 
     fun screenSizeSetting() = vrFloatSetting("ScreenSize", 1.5f)
 
@@ -135,7 +151,13 @@ object QuestVrSettings {
 
     fun dontClearScreenSetting() = vrBooleanSetting("DontClearScreen", false)
 
-    fun disableCpuCullSetting() = vrBooleanSetting("DisableCPUCull", false)
+    fun headCpuCullSetting() = vrBooleanSetting("HeadCPUCull", true)
+
+    fun nonBlockingEfbAccessSetting() = vrBooleanSetting("NonBlockingEFBAccess", true)
+
+    fun asyncEfbCopiesSetting() = vrBooleanSetting("AsyncEFBCopies", false)
+
+    fun nonBlockingPerfQueriesSetting() = vrBooleanSetting("NonBlockingPerfQueries", false)
 
     fun clearEfbCopiesSetting() = vrIntSetting("ClearEFBCopies", 0)
 
@@ -296,18 +318,23 @@ object QuestVrSettings {
             // VR hacks
             useVulkanMultiviewSetting(),
             dontClearScreenSetting(),
-            disableCpuCullSetting(),
+            headCpuCullSetting(),
+            nonBlockingEfbAccessSetting(),
+            asyncEfbCopiesSetting(),
+            nonBlockingPerfQueriesSetting(),
             removeBarsSetting(),
             frameSizeFromXfbSetting(),
             panesOnScreenSetting(),
             detectRenderTargetsSetting(),
             orthoScissorFixSetting(),
             detectSkyboxSetting(),
+            skipBackgroundFillSetting(),
             layeredPaletteConversionSetting(),
             // Passthrough
             passthroughSetting(),
             passthroughRevealUnrenderedSetting(),
             passthroughRemoveBlackClearsSetting(),
+            passthroughSkySetting(),
             passthroughSceneOpacitySetting(),
             passthroughCoverageModeSetting(),
             // Comfort and debug
@@ -317,7 +344,8 @@ object QuestVrSettings {
             cpuLevel5HintSetting(),
             loadCustomShadersSetting(),
             referenceSpaceModeSetting(),
-            trackingModeSetting()
+            trackingModeSetting(),
+            menuToggleButtonSetting()
         )
 
         resettable.forEach { it.delete(settings) }
@@ -387,16 +415,20 @@ object QuestVrSettings {
         StringSetting.MAIN_GFX_BACKEND.setString(settings, "Vulkan")
 
         // The OpenXR immersive session runs whenever the runtime is enabled. "Launch games in VR"
-        // then chooses stereo 3D (StereoMode::OpenXR) vs. a flat mono panel in the VR scene.
+        // then chooses VR stereo 3D (StereoMode::OpenXR) vs. a flat panel in the VR scene.
         val immersive = isOpenXrImmersiveEnabled()
         val stereo = isLaunchInVrEnabled()
         openXrRuntimeSetting().setBoolean(settings, immersive)
         flatScreenSetting().setBoolean(settings, immersive && !stereo)
 
+        // The native side derives StereoMode::OpenXR from EnableOpenXR + FlatScreen, so
+        // GFX_STEREO_MODE keeps the user's Stereoscopy choice, which gives the flat panel its 3D.
+        // A value of OpenXR stored by older versions is cleared.
+        if (IntSetting.GFX_STEREO_MODE.int == STEREO_MODE_OPENXR) {
+            IntSetting.GFX_STEREO_MODE.setInt(settings, 0)
+        }
+
         if (immersive) {
-            // Native side maps EnableOpenXR + FlatScreen to the stereo mode; keep GFX_STEREO_MODE
-            // set to OpenXR only for the stereo path so a stale value can't force stereo in flat.
-            IntSetting.GFX_STEREO_MODE.setInt(settings, if (stereo) STEREO_MODE_OPENXR else 0)
             if (!backendMultithreadingReenabledSetting().boolean) {
                 BooleanSetting.GFX_BACKEND_MULTITHREADING.setBoolean(settings, true)
                 backendMultithreadingReenabledSetting().setBoolean(settings, true)
@@ -406,11 +438,6 @@ object QuestVrSettings {
             // turns it on): games that need it off now render correctly in VR, and the
             // head-pose lock is applied automatically whenever it is off.
             BooleanSetting.GFX_HACK_VI_SKIP.setBoolean(settings, false)
-        } else {
-            // flatScreen already set false above (immersive is false here).
-            if (IntSetting.GFX_STEREO_MODE.int == STEREO_MODE_OPENXR) {
-                IntSetting.GFX_STEREO_MODE.setInt(settings, 0)
-            }
         }
 
         // Controller profiles are configured explicitly by the first-launch prompt or settings UI.

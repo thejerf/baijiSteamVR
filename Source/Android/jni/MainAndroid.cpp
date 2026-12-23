@@ -44,6 +44,7 @@
 #include "Core/DolphinAnalytics.h"
 #include "Core/HW/DVD/DVDInterface.h"
 #include "Core/HW/GCPad.h"
+#include "Core/HW/ProcessorInterface.h"
 #include "Core/HW/Wiimote.h"
 #include "Core/HW/WiimoteReal/WiimoteReal.h"
 #include "Core/HotkeyManager.h"
@@ -52,6 +53,7 @@
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
 #include "Core/System.h"
+#include "jni/NetPlay/NetPlayUICallbacks.h"
 
 #include "DiscIO/Blob.h"
 #include "DiscIO/Enums.h"
@@ -62,7 +64,6 @@
 #include "InputCommon/ControlReference/ControlReference.h"
 #include "InputCommon/ControllerEmu/ControllerEmu.h"
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
-#include "InputCommon/GCAdapter.h"
 #include "InputCommon/InputConfig.h"
 
 #include "UICommon/GameFile.h"
@@ -72,7 +73,10 @@
 #include "VideoCommon/Present.h"
 #include "VideoCommon/VideoBackendBase.h"
 #ifdef ENABLE_VR
+#include "Core/AgentServer/AgentServer.h"
 #include "VideoCommon/VR/OpenXRManager.h"
+#include "VideoCommon/VR/VRAlerts.h"
+#include "VideoCommon/VR/VRTextInput.h"
 #if defined(HAS_VULKAN)
 #include "VideoCommon/VR/OpenXRUtilitySession.h"
 #endif
@@ -80,7 +84,6 @@
 
 #include "jni/AndroidCommon/AndroidCommon.h"
 #include "jni/AndroidCommon/IDCache.h"
-#include "jni/Host.h"
 #include "jni/Input/HotkeyDispatcher.h"
 
 namespace
@@ -231,6 +234,14 @@ std::unique_ptr<GBAHostInterface> Host_CreateGBAHost(std::weak_ptr<HW::GBA::Core
 
 static bool MsgAlert(const char* caption, const char* text, bool yes_no, Common::MsgType style)
 {
+  __android_log_print(ANDROID_LOG_ERROR, DOLPHIN_TAG, "[NativeLibrary] Alert: %s", text);
+
+#ifdef ENABLE_VR
+  // In the headset the dialog is not visible, and it would block this thread until answered.
+  if (VR::ShowAlertInHeadset(caption, text, yes_no, style))
+    return true;
+#endif
+
   JNIEnv* env = IDCache::GetEnvForThread();
 
   jstring j_caption = ToJString(env, caption);
@@ -246,6 +257,21 @@ static bool MsgAlert(const char* caption, const char* text, bool yes_no, Common:
 
   return result != JNI_FALSE;
 }
+
+#ifdef ENABLE_VR
+// Keyboard of the in-game VR menu's text fields: EmulationActivity's hidden text field, which the
+// Quest keyboard overlay edits. Typed text comes back through SetVRMenuText.
+static void ShowVRMenuKeyboard(const std::string& text)
+{
+  JNIEnv* env = IDCache::GetEnvForThread();
+  static const jmethodID show_keyboard = env->GetStaticMethodID(
+      IDCache::GetNativeLibraryClass(), "showVRMenuKeyboard", "(Ljava/lang/String;)V");
+
+  jstring j_text = ToJString(env, text);
+  env->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(), show_keyboard, j_text);
+  env->DeleteLocalRef(j_text);
+}
+#endif
 
 static std::string GetAnalyticValue(const std::string& key)
 {
@@ -267,21 +293,23 @@ extern "C" {
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_UnPauseEmulation(JNIEnv*,
                                                                                      jclass)
 {
-  HostThreadLock guard;
   Core::SetState(Core::System::GetInstance(), Core::State::Running);
 }
 
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_PauseEmulation(
     JNIEnv*, jclass, bool override_achievement_restrictions)
 {
-  HostThreadLock guard;
   Core::SetState(Core::System::GetInstance(), Core::State::Paused, true,
                  override_achievement_restrictions);
 }
 
+JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_ResetEmulation(JNIEnv*, jclass)
+{
+  Core::System::GetInstance().GetProcessorInterface().ResetButton_Tap();
+}
+
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_StopEmulation(JNIEnv*, jclass)
 {
-  HostThreadLock guard;
   Core::Stop(Core::System::GetInstance());
 
   // Kick the waiting event
@@ -292,9 +320,38 @@ JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_RequestOpenX
                                                                                           jclass)
 {
 #ifdef ENABLE_VR
-  HostThreadLock guard;
   if (VR::g_openxr)
     VR::g_openxr->RequestRecenter();
+#endif
+}
+
+// Debug hook for the in-game VR menu (EmulationActivity's adb receiver). action: 0 = close,
+// 1 = open, 2 = toggle, anything else = leave as is. With u/v in [0, 1] it also points at the
+// panel (and clicks) as if a controller did.
+JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_DebugVRMenu(
+    JNIEnv*, jclass, jint action, jfloat u, jfloat v, jboolean click)
+{
+#ifdef ENABLE_VR
+  if (!VR::g_openxr)
+    return;
+  if (action == 0 || action == 1)
+    VR::g_openxr->RequestMenuOpen(action == 1);
+  else if (action == 2)
+    VR::g_openxr->RequestMenuOpen(!Common::VR::OpenXRInputState::GetSnapshot().menu.open);
+  if (u >= 0.0f && v >= 0.0f)
+    VR::g_openxr->InjectMenuDebugPointer(u, v, click);
+#endif
+}
+
+// Text of the VR menu's keyboard field after each edit (see ShowVRMenuKeyboard); `done` when
+// the keyboard's Enter key finished it.
+JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_SetVRMenuText(JNIEnv* env,
+                                                                                   jclass,
+                                                                                   jstring text,
+                                                                                   jboolean done)
+{
+#ifdef ENABLE_VR
+  VR::TextInput::SetText(GetJString(env, text), done != JNI_FALSE);
 #endif
 }
 
@@ -472,7 +529,6 @@ JNIEXPORT jstring JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_GetGitRev
 
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_SaveScreenShot(JNIEnv*, jclass)
 {
-  HostThreadLock guard;
   Core::SaveScreenShot();
 }
 
@@ -485,28 +541,24 @@ JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_eglBindAPI(J
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_SaveState(JNIEnv*, jclass,
                                                                               jint slot)
 {
-  HostThreadLock guard;
   State::Save(Core::System::GetInstance(), slot);
 }
 
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_SaveStateAs(JNIEnv* env, jclass,
                                                                                 jstring path)
 {
-  HostThreadLock guard;
   State::SaveAs(Core::System::GetInstance(), GetJString(env, path));
 }
 
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_LoadState(JNIEnv*, jclass,
                                                                               jint slot)
 {
-  HostThreadLock guard;
   State::Load(Core::System::GetInstance(), slot);
 }
 
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_LoadStateAs(JNIEnv* env, jclass,
                                                                                 jstring path)
 {
-  HostThreadLock guard;
   State::LoadAs(Core::System::GetInstance(), GetJString(env, path));
 }
 
@@ -535,7 +587,6 @@ Java_org_dolphinemu_dolphinemu_utils_DirectoryInitialization_SetGpuDriverDirecto
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_SetUserDirectory(
     JNIEnv* env, jclass, jstring jDirectory)
 {
-  HostThreadLock guard;
   UICommon::SetUserDirectory(GetJString(env, jDirectory));
 }
 
@@ -548,7 +599,6 @@ JNIEXPORT jstring JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_GetUserDi
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_SetCacheDirectory(
     JNIEnv* env, jclass, jstring jDirectory)
 {
-  HostThreadLock guard;
   File::SetUserPath(D_CACHE_IDX, GetJString(env, jDirectory));
 }
 
@@ -578,7 +628,6 @@ JNIEXPORT jint JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_GetMaxLogLev
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_WipeJitBlockProfilingData(
     JNIEnv* env, jclass native_library_class)
 {
-  HostThreadLock guard;
   auto& system = Core::System::GetInstance();
   auto& jit_interface = system.GetJitInterface();
   const Core::CPUThreadGuard cpu_guard(system);
@@ -594,7 +643,6 @@ JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_WipeJitBlock
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_WriteJitBlockLogDump(
     JNIEnv* env, jclass native_library_class)
 {
-  HostThreadLock guard;
   auto& system = Core::System::GetInstance();
   auto& jit_interface = system.GetJitInterface();
   const Core::CPUThreadGuard cpu_guard(system);
@@ -644,17 +692,11 @@ JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_SurfaceDestr
   {
     // If emulation continues running without a valid surface, we will probably crash,
     // so pause emulation until we get a valid surface again. EmulationFragment handles resuming.
-
-    HostThreadLock host_identity_guard;
-
     while (s_is_booting.IsSet())
     {
       // Need to wait for boot to finish before we can pause
-      host_identity_guard.Unlock();
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      host_identity_guard.Lock();
     }
-
     if (Core::GetState(Core::System::GetInstance()) == Core::State::Running)
       Core::SetState(Core::System::GetInstance(), Core::State::Paused);
   }
@@ -688,45 +730,29 @@ JNIEXPORT jfloat JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_GetGameAsp
 
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_RefreshWiimotes(JNIEnv*, jclass)
 {
-  HostThreadLock guard;
   WiimoteReal::Refresh();
 }
 
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_ReloadConfig(JNIEnv*, jclass)
 {
-  HostThreadLock guard;
   SConfig::GetInstance().LoadSettings();
 }
 
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_ResetDolphinSettings(JNIEnv*,
                                                                                          jclass)
 {
-  HostThreadLock guard;
   SConfig::ResetAllSettings();
   UICommon::SetUserDirectory(File::GetUserPath(D_USER_IDX));
 }
 
-JNIEXPORT void JNICALL
-Java_org_dolphinemu_dolphinemu_NativeLibrary_UpdateGCAdapterScanThread(JNIEnv*, jclass)
-{
-  HostThreadLock guard;
-  if (GCAdapter::UseAdapter())
-  {
-    GCAdapter::StartScanThread();
-  }
-  else
-  {
-    GCAdapter::StopScanThread();
-  }
-}
-
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_Initialize(JNIEnv*, jclass)
 {
-  HostThreadLock guard;
-
   UICommon::CreateDirectories();
   Common::RegisterMsgAlertHandler(&MsgAlert);
   DolphinAnalytics::AndroidSetGetValFunc(&GetAnalyticValue);
+#ifdef ENABLE_VR
+  VR::TextInput::SetShowKeyboardFunction(&ShowVRMenuKeyboard);
+#endif
 
   WiimoteReal::InitAdapterClass();
   UICommon::Init();
@@ -778,8 +804,6 @@ static bool IsQuestRecenterOnLaunchEnabled()
 
 static void Run(JNIEnv* env, std::unique_ptr<BootParameters>&& boot, bool riivolution)
 {
-  HostThreadLock host_identity_guard;
-
   if (riivolution && std::holds_alternative<BootParameters::Disc>(boot->parameters))
   {
     const std::string& riivolution_dir = File::GetUserPath(D_RIIVOLUTION_IDX);
@@ -825,6 +849,12 @@ static void Run(JNIEnv* env, std::unique_ptr<BootParameters>&& boot, bool riivol
     // thread. Stopped below before Core::Shutdown so it never reads a torn-down
     // ControllerInterface.
     s_hotkey_dispatcher.Start([] { s_update_main_frame_event.Set(); });
+
+#ifdef ENABLE_VR
+    // The agent server (off unless enabled in the VR settings) runs while the game does; reach it
+    // from a PC with adb forward tcp:<port> tcp:<port>.
+    AgentServer::Server::GetInstance().ApplyConfig();
+#endif
   }
 
   s_is_booting.Clear();
@@ -833,22 +863,22 @@ static void Run(JNIEnv* env, std::unique_ptr<BootParameters>&& boot, bool riivol
 
   while (Core::IsRunning(Core::System::GetInstance()))
   {
-    host_identity_guard.Unlock();
     s_update_main_frame_event.Wait();
-    host_identity_guard.Lock();
     Core::HostDispatchJobs(Core::System::GetInstance());
   }
 
   // Must stop before Core::Shutdown so the dispatcher thread doesn't poll a torn-down
   // ControllerInterface. Worst-case join latency is one poll period (~11ms).
   s_hotkey_dispatcher.Stop();
+#ifdef ENABLE_VR
+  AgentServer::Server::GetInstance().Shutdown();
+#endif
 
   s_game_metadata_is_valid = false;
   Core::Shutdown(Core::System::GetInstance());
 #ifdef ENABLE_VR
   VR::OpenXRManager::ClearAndroidAppInfo(env);
 #endif
-  host_identity_guard.Unlock();
 
   env->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(),
                             IDCache::GetFinishEmulationActivity());
@@ -880,6 +910,22 @@ Java_org_dolphinemu_dolphinemu_NativeLibrary_Run___3Ljava_lang_String_2ZLjava_la
       BootSessionData(GetJString(env, jSavestate), delete_state));
 }
 
+JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_RunNetPlay(
+    JNIEnv* env, jclass, jobjectArray jPaths, jboolean jRiivolution, jlong jBootSessionData)
+{
+  auto boot_session_data =
+      std::unique_ptr<BootSessionData>(reinterpret_cast<BootSessionData*>(jBootSessionData));
+  if (!boot_session_data)
+  {
+    env->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(), IDCache::GetDisplayToastMsg(),
+                              ToJString(env, "Netplay: no boot session data"), JNI_TRUE);
+    env->CallStaticVoidMethod(IDCache::GetNativeLibraryClass(),
+                              IDCache::GetFinishEmulationActivity());
+    return;
+  }
+  Run(env, JStringArrayToVector(env, jPaths), jRiivolution, std::move(*boot_session_data));
+}
+
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_RunSystemMenu(JNIEnv* env,
                                                                                   jclass)
 {
@@ -889,7 +935,6 @@ JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_RunSystemMen
 JNIEXPORT void JNICALL Java_org_dolphinemu_dolphinemu_NativeLibrary_ChangeDisc(JNIEnv* env, jclass,
                                                                                jstring jFile)
 {
-  HostThreadLock guard;
   const std::string path = GetJString(env, jFile);
   __android_log_print(ANDROID_LOG_INFO, DOLPHIN_TAG, "Change Disc: %s", path.c_str());
   auto& system = Core::System::GetInstance();

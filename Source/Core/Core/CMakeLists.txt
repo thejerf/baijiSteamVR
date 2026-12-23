@@ -53,6 +53,8 @@ add_library(core
   ConfigLoaders/MovieConfigLoader.h
   ConfigLoaders/NetPlayConfigLoader.cpp
   ConfigLoaders/NetPlayConfigLoader.h
+  ConfigLoaders/VRGameConfigLoader.cpp
+  ConfigLoaders/VRGameConfigLoader.h
   ConfigManager.cpp
   ConfigManager.h
   Core.cpp
@@ -70,7 +72,6 @@ add_library(core
   Debugger/Debugger_SymbolMap.h
   Debugger/Dump.cpp
   Debugger/Dump.h
-  Debugger/GCELF.h
   Debugger/OSThread.cpp
   Debugger/OSThread.h
   Debugger/PPCDebugInterface.cpp
@@ -250,6 +251,8 @@ add_library(core
   HW/HSP/HSP_Device.h
   HW/HSP/HSP_DeviceARAMExpansion.cpp
   HW/HSP/HSP_DeviceARAMExpansion.h
+  HW/HSP/HSP_DeviceGBPlayer.cpp
+  HW/HSP/HSP_DeviceGBPlayer.h
   HW/HSP/HSP_DeviceNull.cpp
   HW/HSP/HSP_DeviceNull.h
   HW/HW.cpp
@@ -294,6 +297,22 @@ add_library(core
   HW/StreamADPCM.h
   HW/SystemTimers.cpp
   HW/SystemTimers.h
+  HW/Triforce/DeckReader.cpp
+  HW/Triforce/DeckReader.h
+  HW/Triforce/FZeroAX.cpp
+  HW/Triforce/FZeroAX.h
+  HW/Triforce/ICCardReader.cpp
+  HW/Triforce/ICCardReader.h
+  HW/Triforce/IOPorts.cpp
+  HW/Triforce/IOPorts.h
+  HW/Triforce/JVSIO.cpp
+  HW/Triforce/JVSIO.h
+  HW/Triforce/MarioKartGP.cpp
+  HW/Triforce/MarioKartGP.h
+  HW/Triforce/SerialDevice.cpp
+  HW/Triforce/SerialDevice.h
+  HW/Triforce/Touchscreen.cpp
+  HW/Triforce/Touchscreen.h
   HW/VideoInterface.cpp
   HW/VideoInterface.h
   HW/WII_IPC.cpp
@@ -345,6 +364,8 @@ add_library(core
   HW/WiimoteEmu/Speaker.h
   HW/WiimoteEmu/WiimoteEmu.cpp
   HW/WiimoteEmu/WiimoteEmu.h
+  HW/WiimoteMotionTracker.cpp
+  HW/WiimoteMotionTracker.h
   HW/WiimoteReal/WiimoteReal.cpp
   HW/WiimoteReal/WiimoteReal.h
   HW/WiiSave.cpp
@@ -573,6 +594,20 @@ add_library(core
   WiiUtils.h
 )
 
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/AchievementApprovedHash.h
+  COMMAND ${CMAKE_COMMAND}
+          -DJSON_FILE=${CMAKE_SOURCE_DIR}/Data/Sys/ApprovedInis.json
+          -DTEMPLATE_FILE=${CMAKE_CURRENT_SOURCE_DIR}/AchievementApprovedHash.h.in
+          -DOUTPUT_FILE=${CMAKE_CURRENT_BINARY_DIR}/AchievementApprovedHash.h
+          -P ${CMAKE_SOURCE_DIR}/CMake/GenerateAchievementHash.cmake
+  DEPENDS ${CMAKE_SOURCE_DIR}/Data/Sys/ApprovedInis.json
+          ${CMAKE_CURRENT_SOURCE_DIR}/AchievementApprovedHash.h.in
+  COMMENT "Generating AchievementApprovedHash.h"
+)
+
+target_sources(core PRIVATE AchievementApprovedHash.h)
+
 if(_M_X86_64)
   target_sources(core PRIVATE
     DSP/Jit/x64/DSPEmitter.cpp
@@ -650,6 +685,100 @@ elseif(_M_ARM_64)
   )
 endif()
 
+if(ENABLE_VR)
+  # The Agent Server: an MCP endpoint for AI agents (see AgentServer/AgentServer.h).
+  set(AGENT_SERVER_SOURCES
+    AgentServer/AgentInput.cpp
+    AgentServer/AgentInput.h
+    AgentServer/AgentServer.cpp
+    AgentServer/AgentServer.h
+    AgentServer/CallGate.cpp
+    AgentServer/CallGate.h
+    AgentServer/CodeAnalysis.cpp
+    AgentServer/CodeAnalysis.h
+    AgentServer/FrameCounters.cpp
+    AgentServer/FrameCounters.h
+    AgentServer/HttpServer.cpp
+    AgentServer/HttpServer.h
+    AgentServer/Instructions.cpp
+    AgentServer/LogBuffer.cpp
+    AgentServer/LogBuffer.h
+    AgentServer/McpServer.cpp
+    AgentServer/McpServer.h
+    AgentServer/OverrideSession.cpp
+    AgentServer/OverrideSession.h
+    AgentServer/PatchTemplates.cpp
+    AgentServer/PatchTemplates.h
+    AgentServer/PointerScan.cpp
+    AgentServer/PointerScan.h
+    AgentServer/ToolHelpers.cpp
+    AgentServer/ToolHelpers.h
+    AgentServer/ToolRegistry.cpp
+    AgentServer/ToolRegistry.h
+    AgentServer/Tools/CodeTools.cpp
+    AgentServer/Tools/ConfigTools.cpp
+    AgentServer/Tools/DrawTools.cpp
+    AgentServer/Tools/EmulationTools.cpp
+    AgentServer/Tools/ExperimentTools.cpp
+    AgentServer/Tools/InputTools.cpp
+    AgentServer/Tools/MemoryTools.cpp
+    AgentServer/Tools/OverrideTools.cpp
+    AgentServer/Tools/PointerTools.cpp
+    AgentServer/Tools/ReportTools.cpp
+    AgentServer/Tools/ScreenshotTools.cpp
+    AgentServer/Tools/Tools.h
+    AgentServer/Tools/VRPatchTools.cpp
+    AgentServer/Tracepoints.cpp
+    AgentServer/Tracepoints.h
+    AgentServer/TransformScan.cpp
+    AgentServer/TransformScan.h
+    # Issue reports (Tools > Issue Report): they use the agent's capture and frame steps.
+    IssueReport/InputRecorder.cpp
+    IssueReport/InputRecorder.h
+    IssueReport/RecordingFrames.cpp
+    IssueReport/RecordingFrames.h
+    IssueReport/Report.cpp
+    IssueReport/Report.h
+    IssueReport/ReportCapture.cpp
+    IssueReport/ReportCapture.h
+  )
+  target_sources(core PRIVATE ${AGENT_SERVER_SOURCES})
+
+  # VR game patches: per-game Lua files (see VRPatch/VRPatch.h). Lua is C and reports errors with
+  # longjmp, so these files need no exceptions; ScriptContext.h has the rules its bindings follow.
+  target_sources(core PRIVATE
+    VRPatch/ApiReference.cpp
+    VRPatch/BindingsMem.cpp
+    VRPatch/BindingsMisc.cpp
+    VRPatch/BindingsVR.cpp
+    VRPatch/GeckoRegion.cpp
+    VRPatch/GeckoRegion.h
+    VRPatch/MemoryAccess.cpp
+    VRPatch/MemoryAccess.h
+    VRPatch/PatchIni.cpp
+    VRPatch/PatchIni.h
+    VRPatch/PatchScript.cpp
+    VRPatch/PatchScript.h
+    VRPatch/PatchTypes.cpp
+    VRPatch/PatchTypes.h
+    VRPatch/Prelude.cpp
+    VRPatch/ScriptContext.h
+    VRPatch/StickTurn.cpp
+    VRPatch/StickTurn.h
+    VRPatch/VRPatch.h
+    VRPatch/VRPatchManager.cpp
+    VRPatch/VRSettingsTable.cpp
+    VRPatch/VRSettingsTable.h
+  )
+  target_link_libraries(core PRIVATE lua)
+  # Tool handlers report errors with C++ exceptions, which Dolphin is built without outside MSVC.
+  # No exception leaves agent code: every entry point that Dolphin calls catches them.
+  if(NOT MSVC)
+    list(FILTER AGENT_SERVER_SOURCES INCLUDE REGEX "[.]cpp$")
+    set_source_files_properties(${AGENT_SERVER_SOURCES} PROPERTIES COMPILE_OPTIONS -fexceptions)
+  endif()
+endif()
+
 target_link_libraries(core
 PUBLIC
   audiocommon
@@ -660,7 +789,6 @@ PUBLIC
   inputcommon
   MbedTLS::mbedtls
   pugixml
-  RangeSet::RangeSet
   sfml-network
   videonull
   videoogl

@@ -5,6 +5,7 @@
 
 #include <OptionParser.h>
 #include <csignal>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -12,7 +13,7 @@
 #ifndef _WIN32
 #include <unistd.h>
 #else
-#include <Windows.h>
+#include <windows.h>
 #endif
 
 #include "Common/ScopeGuard.h"
@@ -187,6 +188,13 @@ static std::unique_ptr<Platform> GetPlatform(const optparse::Values& options)
 
 int main(const int argc, char* argv[])
 {
+#ifdef BAIJI_STEAMVR
+  // Keep the Vulkan driver loaded once a game has used it. Mesa's Turnip registers thread-exit
+  // cleanup on threads that called it, so unloading it with the game's VkInstance crashes the next
+  // of those threads to exit (seen when stopping a game in Flat mode).
+  setenv("VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING", "1", true);
+#endif
+
   const auto parser =
       CommandLineParse::CreateParser(CommandLineParse::ParserOptions::OmitGUIOptions);
   parser->add_option("-p", "--platform")

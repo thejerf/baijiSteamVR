@@ -33,6 +33,7 @@
 
 class AbstractFramebuffer;
 class AbstractStagingTexture;
+class FramebufferManager;
 class PointerWrap;
 struct SamplerState;
 struct VideoConfig;
@@ -41,6 +42,7 @@ namespace VideoCommon
 {
 class CustomTextureData;
 class GameTextureAsset;
+class MaterialResource;
 }  // namespace VideoCommon
 
 constexpr std::string_view EFB_DUMP_PREFIX = "efb1";
@@ -97,6 +99,59 @@ struct EFBCopyParams
   bool apply_gamma;
 };
 
+struct FramebufferCopyRawData
+{
+  u32 dest_address;
+  u32 copy_width;
+  u32 copy_height;
+
+  u32 dest_stride;
+  EFBCopyFormat efbcopy_format;
+
+  bool is_depth_format;
+  bool is_intensity_format;
+  bool half_scale;
+  float y_scale;
+  float gamma;
+
+  MathUtil::Rectangle<int> src_rect;
+
+  bool clamp_top;
+  bool clamp_bottom;
+  CopyFilterCoefficients::Values filter_coefficients;
+
+  // DolphinXR: source region for the VRAM copy when it differs from src_rect (the VR presentation
+  // region of an XFB copy, for the cinematic-bar fix).
+  std::optional<MathUtil::Rectangle<int>> vr_vram_src_rect;
+  // DolphinXR: source region for the RAM copy when it differs from src_rect (the Metroid Prime
+  // scan visor blocks, read where the left eye shows them: GazeRamCopies).
+  std::optional<MathUtil::Rectangle<int>> vr_ram_src_rect;
+  // DolphinXR: the VRAM copy takes the EFB's first layer (the left eye) into every layer, for a
+  // block moved to where the left eye shows it (a reticle in the 3D scene, GazeRamCopies 2).
+  bool vr_vram_mono = false;
+};
+
+struct FramebufferCopyResolvedData
+{
+  // Source details
+  FramebufferCopyRawData source_data;
+  PixelFormat pixel_format;
+
+  // Derived details
+  bool is_xfb;
+  bool copy_to_vram;
+  bool copy_to_ram;
+  u32 memory_width;
+  u32 memory_height;
+  u32 scaled_memory_width;
+  u32 scaled_memory_height;
+  TextureFormat memory_format;
+  u32 bytes_per_row;
+  u32 num_blocks_y;
+  u32 covered_range;
+  bool linear_filter;
+};
+
 template <>
 struct fmt::formatter<EFBCopyParams>
 {
@@ -136,6 +191,30 @@ struct TCacheEntry
   bool should_force_safe_hashing = false;  // for XFB
   bool is_xfb_copy = false;
   bool is_xfb_container = false;
+  // DolphinXR: every layer of this EFB copy holds the left eye's picture (ApplyVRMonoEFBCopy).
+  bool vr_mono_layers = false;
+  // DolphinXR: this XFB copy resampled the scene's lines over all of its own
+  // (VR::ConsumeVRPresentationSourceRegion: Metroid Prime Trilogy renders 448 lines of a 480-line
+  // copy), so the eyes' picture is the whole copy, not the lines the VI shows of it.
+  bool vr_scene_fills_copy = false;
+  // DolphinXR: the same block taken where each eye sees it, and per eye how far (native EFB
+  // pixels, x and y) from the game's rectangle (PerEyeScreenCopies). A fullscreen draw that
+  // distorts the block (the warp around Metroid Prime's charged shots) samples this one and is
+  // moved as far in each eye; others keep the game's copy (Echoes' sun glare test draws its
+  // block back over a quad it drew at the game's spot).
+  std::unique_ptr<AbstractTexture> vr_per_eye_texture;
+  std::unique_ptr<AbstractFramebuffer> vr_per_eye_framebuffer;
+  std::optional<std::array<std::array<int, 2>, 2>> vr_eye_offsets;
+  // DolphinXR: an EFB copy's source rectangle (native EFB pixels) and the count of XFB copies made
+  // before it (TextureCacheBase::GetBoundEfbCopyOfThisFrame).
+  MathUtil::Rectangle<int> vr_copy_src_rect;
+  u32 vr_copy_xfb_count = 0;
+  // DolphinXR: this EFB copy follows 3D draws rendered natively in a render target
+  // (DetectRenderTargets): a picture from the game's camera, such as a portrait or a preview.
+  bool vr_copy_of_3d_render_target = false;
+  // DolphinXR: this EFB copy follows only 2D draws rendered natively in a render target, from
+  // textures that hold no eye's view: a picture the game composed, such as a loading screen.
+  bool vr_copy_of_2d_picture = false;
   u64 id = 0;
   u32 content_semaphore = 0;  // Counts up
 
@@ -165,8 +244,20 @@ struct TCacheEntry
   std::unique_ptr<AbstractStagingTexture> pending_efb_copy;
   u32 pending_efb_copy_width = 0;
   u32 pending_efb_copy_height = 0;
+  // Async EFB copies: a sync point (draw done, PE token) passed while the copy was still on the
+  // GPU. The guest memory hash taken then shows whether the game wrote there before the late write.
+  bool pending_efb_copy_past_sync = false;
+  u64 pending_efb_copy_sync_hash = 0;
+  u64 pending_efb_copy_sync_time_us = 0;
+  u32 pending_efb_copy_sync_frame = 0;
 
-  std::string texture_info_name = "";
+  // The texture dump name. Assign through SetTextureInfoName so the parsed dump-name hash
+  // stays in sync; GetOverrideHash() is read for every bound texture of every draw.
+  void SetTextureInfoName(std::string name);
+  const std::string& GetTextureInfoName() const { return m_texture_info_name; }
+  // XXH64 from the dump name when it has one (matches dump filenames and override INIs),
+  // otherwise the live content hash, which changes with EFB/palette content.
+  u64 GetOverrideHash() const { return m_texture_name_hash != 0 ? m_texture_name_hash : hash; }
 
   VideoCommon::CustomAsset::TimeType last_load_time;
   std::shared_ptr<HiresTexture> hires_texture;
@@ -237,9 +328,39 @@ struct TCacheEntry
   u32 GetNumLayers() const { return texture->GetConfig().layers; }
   AbstractTextureFormat GetFormat() const { return texture->GetConfig().format; }
   void DoState(PointerWrap& p);
+
+private:
+  std::string m_texture_info_name;
+  // Only the parsed dump-name hash is cached; the fallback content hash is always read live.
+  u64 m_texture_name_hash = 0;
 };
 
 using RcTcacheEntry = std::shared_ptr<TCacheEntry>;
+
+struct PartialTextureUpdateContext
+{
+  RcTcacheEntry target_entry;
+  RcTcacheEntry source_entry;
+
+  bool needs_reinterpret = false;
+  RcTcacheEntry reinterpret_entry;
+
+  bool needs_palette = false;
+  TLUTFormat tlutfmt = TLUTFormat::IA8;
+  u32 texel_offset;
+  RcTcacheEntry palette_entry;
+
+  bool needs_scale = false;
+  RcTcacheEntry source_scale_entry;
+
+  // Store off the original target for reference during scale operation
+  RcTcacheEntry target_prescaled_entry;
+
+  // Rectangles, post scaling
+  MathUtil::Rectangle<int> src_rect;
+  MathUtil::Rectangle<int> dst_rect;
+  u32 layers_to_copy = 0;
+};
 
 class TextureCacheBase
 {
@@ -277,7 +398,7 @@ public:
   void Invalidate();
   void ReleaseToPool(TCacheEntry* entry);
 
-  TCacheEntry* Load(u32 stage);
+  RcTcacheEntry Load(u32 stage);
   RcTcacheEntry GetTexture(const int textureCacheSafetyColorSampleSize,
                            const TextureInfo& texture_info);
   RcTcacheEntry GetXFBTexture(u32 address, u32 width, u32 height, u32 stride,
@@ -295,21 +416,68 @@ public:
   // Returns true if the texture bound to the given stage is an EFB copy (not an XFB copy),
   // reporting its native dimensions for the VR effect-buffer heuristic.
   bool IsBoundEfbCopy(u32 stage, u32* native_width, u32* native_height) const;
+  // The source rectangle (native EFB pixels) of the texture bound to a stage when it is an EFB copy
+  // the game made since its last XFB copy, with an eye in each layer. Drawn back over that
+  // rectangle, it puts back what was there.
+  std::optional<MathUtil::Rectangle<int>> GetBoundEfbCopyOfThisFrame(u32 stage) const;
+  // XFB copies made so far: one per game frame (see m_xfb_copy_count).
+  u32 GetXFBCopyCount() const { return m_xfb_copy_count; }
+  // VR: a 3D draw was rendered natively in a render target; the next EFB copy is a picture of it.
+  void NoteVRRenderTarget3DDraw() { m_vr_render_target_3d_drawn = true; }
+  // Whether the texture bound to a stage is an EFB copy of such a picture.
+  bool IsBoundCopyOf3DRenderTarget(u32 stage) const;
+  // VR: a 2D draw was rendered natively in a render target. eye_view: it sampled the eyes' views
+  // (a bloom pass), and the next EFB copy is not a flat picture.
+  void NoteVRRenderTarget2DDraw(bool eye_view)
+  {
+    m_vr_render_target_2d_drawn = true;
+    m_vr_render_target_eye_view |= eye_view;
+  }
+  // Whether the texture bound to a stage holds the eyes' views: a copy with an eye in each layer,
+  // not one of a picture rendered natively.
+  bool IsBoundEyeViewCopy(u32 stage) const;
+  // Whether the texture bound to a stage is an EFB copy of a picture composed in 2D in a render
+  // target (NoteVRRenderTarget2DDraw), without 3D draws.
+  bool IsBoundCopyOf2DPicture(u32 stage) const;
+  // Where the texture bound to a stage comes from, for the VR agent's captures (a VR patch can
+  // then change the texture in emulated RAM).
+  struct BoundTextureSource
+  {
+    u32 address = 0;
+    u32 width = 0;
+    u32 height = 0;
+    TextureFormat format = TextureFormat::I4;
+    bool efb_copy = false;
+  };
+  std::optional<BoundTextureSource> GetBoundTextureSource(u32 stage) const;
+  // The entry bound to a stage (VR frame interpolation keeps it for the frame's replays).
+  RcTcacheEntry GetBoundEntry(u32 stage) const
+  {
+    return stage < m_bound_textures.size() ? m_bound_textures[stage] : RcTcacheEntry{};
+  }
+  // PerEyeScreenCopies: binds the per-eye block of the EFB copy bound at this stage for the
+  // current draw and returns how far it was moved per eye (TCacheEntry::vr_eye_offsets).
+  std::optional<std::array<std::array<int, 2>, 2>> ApplyVRPerEyeCopy(u32 stage);
   // Fullscreen override opt-in: repair a one-layer texture which was partially updated from a
   // same-address stereo EFB copy, then rebind the promoted texture for the current draw.
   bool ApplyVRPreserveStereoEFBFix(u32 stage);
-  void CopyRenderTargetToTexture(u32 dstAddr, EFBCopyFormat dstFormat, u32 width, u32 height,
-                                 u32 dstStride, bool is_depth_copy,
-                                 const MathUtil::Rectangle<int>& srcRect, bool isIntensity,
-                                 bool scaleByHalf, float y_scale, float gamma, bool clamp_top,
-                                 bool clamp_bottom,
-                                 const CopyFilterCoefficients::Values& filter_coefficients,
-                                 const MathUtil::Rectangle<int>* vram_source_rect = nullptr);
+  // Override opt-in (mono_efb_copy): a stereo EFB copy bound at this stage takes its left eye's
+  // picture in every layer, once per copy, and is rebound for the current draw.
+  bool ApplyVRMonoEFBCopy(u32 stage);
+  void CopyRenderTargetToTexture(FramebufferCopyResolvedData& resolved_data);
 
   void ScaleTextureCacheEntryTo(RcTcacheEntry& entry, u32 new_width, u32 new_height);
 
   // Flushes all pending EFB copies to emulated RAM.
   void FlushEFBCopies();
+
+  // Flushes pending EFB copies at a point where the game may read them (draw done, PE tokens).
+  // With [VR] AsyncEFBCopies, copies the GPU has not finished yet are not waited for: they stay
+  // pending and WriteCompletedEFBCopies() writes them once done.
+  void FlushEFBCopiesAtSyncPoint();
+  // Writes the pending EFB copies whose GPU copy has completed, in issue order, without waiting.
+  // Only does work with [VR] AsyncEFBCopies.
+  void WriteCompletedEFBCopies();
 
   // Flush any Bound textures that can't be reused
   void FlushStaleBinds();
@@ -330,6 +498,19 @@ public:
   static SamplerState GetSamplerState(u32 index, float custom_tex_scale, bool custom_tex,
                                       bool has_arbitrary_mips);
 
+  // VR: true when a stereo EFB-copy source must be palette-converted per layer (Metroid visors).
+  static bool ShouldUseLayeredPaletteConversion(const TCacheEntry& source, TLUTFormat tlutfmt);
+  static FramebufferCopyResolvedData
+  ResolveFramebufferCopyData(const FramebufferCopyRawData& copy_data);
+
+  static void RenderPaletteEntry(u32 texel_buffer_offset, const RcTcacheEntry& entry,
+                                 AbstractTexture* texture, TLUTFormat tlutfmt,
+                                 bool use_layered_pipeline = false);
+  static void RenderReinterpretEntry(const RcTcacheEntry& entry, AbstractTexture* texture,
+                                     TextureFormat old_format, TextureFormat new_format);
+
+  void ExecutePartialTextureUpdate(const PartialTextureUpdateContext& context);
+
 protected:
   // Decodes the specified data to the GPU texture specified by entry.
   // Returns false if the configuration is not supported.
@@ -341,16 +522,20 @@ protected:
                           u32 aligned_height, u32 row_stride, const u8* palette,
                           TLUTFormat palette_format);
 
-  virtual void CopyEFB(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native_width,
-                       u32 bytes_per_row, u32 num_blocks_y, u32 memory_stride,
+  virtual void CopyEFB(AbstractStagingTexture* dst, FramebufferManager* frame_buffer_manager,
+                       const EFBCopyParams& params, u32 native_width, u32 bytes_per_row,
+                       u32 num_blocks_y, u32 memory_stride,
                        const MathUtil::Rectangle<int>& src_rect, bool scale_by_half,
                        bool linear_filter, float y_scale, float gamma, bool clamp_top,
                        bool clamp_bottom, const std::array<u32, 3>& filter_coefficients);
-  virtual void CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_copy,
-                                   const MathUtil::Rectangle<int>& src_rect, bool scale_by_half,
-                                   bool linear_filter, EFBCopyFormat dst_format, bool is_intensity,
-                                   float gamma, bool clamp_top, bool clamp_bottom,
-                                   const std::array<u32, 3>& filter_coefficients);
+  // vr_mono_layers: every layer of the copy takes the EFB's first layer (the left eye).
+  // vr_right_src_rect: the second layer (the right eye) is taken from this rectangle, of the same
+  // size as src_rect.
+  virtual void CopyEFBToCacheEntry(
+      RcTcacheEntry& entry, bool is_depth_copy, const MathUtil::Rectangle<int>& src_rect,
+      bool scale_by_half, bool linear_filter, EFBCopyFormat dst_format, bool is_intensity,
+      float gamma, bool clamp_top, bool clamp_bottom, const std::array<u32, 3>& filter_coefficients,
+      bool vr_mono_layers, const std::optional<MathUtil::Rectangle<int>>& vr_right_src_rect);
 
   alignas(16) u8* m_temp = nullptr;
   size_t m_temp_size = 0;
@@ -363,7 +548,7 @@ private:
 
   static bool DidLinkedAssetsChange(const TCacheEntry& entry);
 
-  TCacheEntry* LoadImpl(u32 stage, bool force_reload);
+  RcTcacheEntry LoadImpl(u32 stage, bool force_reload);
 
   bool CreateUtilityTextures();
 
@@ -375,11 +560,19 @@ private:
                                    bool custom_arbitrary_mipmaps, bool skip_texture_dump);
 
   RcTcacheEntry GetXFBFromCache(u32 address, u32 width, u32 height, u32 stride);
+  // VR: the XFB copy at this address among the game's last ones (m_vr_recent_xfb_copies).
+  RcTcacheEntry GetVRRecentXFBCopy(u32 address, u32 width, u32 height, u32 stride) const;
 
-  RcTcacheEntry ApplyPaletteToEntry(RcTcacheEntry& entry, const u8* palette, TLUTFormat tlutfmt);
+  std::pair<RcTcacheEntry, u32> CreatePaletteEntryWithOffset(const RcTcacheEntry& entry,
+                                                             const u8* palette);
 
-  RcTcacheEntry ReinterpretEntry(const RcTcacheEntry& existing_entry, TextureFormat new_format);
+  RcTcacheEntry CreateReinterpretEntry(const RcTcacheEntry& existing_entry,
+                                       TextureFormat new_format);
 
+  PartialTextureUpdateContext
+  BuildPartialUpdateContext(const RcTcacheEntry& target, const RcTcacheEntry& source,
+                            const u8* palette, TLUTFormat tlutfmt, bool is_palette_texture,
+                            u32 block_width, u32 block_height, u32 block_size, u32 numBlocksX);
   RcTcacheEntry DoPartialTextureUpdates(RcTcacheEntry& entry_to_update, const u8* palette,
                                         TLUTFormat tlutfmt);
   void StitchXFBCopy(RcTcacheEntry& entry_to_update);
@@ -388,6 +581,10 @@ private:
 
   RcTcacheEntry AllocateCacheEntry(const TextureConfig& config);
   std::optional<TexPoolEntry> AllocateTexture(const TextureConfig& config);
+  // PerEyeScreenCopies: the copy's block taken again from each eye's rectangle into the entry's
+  // per-eye texture.
+  void CopyVRPerEyeBlock(RcTcacheEntry& entry, const FramebufferCopyResolvedData& resolved_data,
+                         const std::array<MathUtil::Rectangle<int>, 2>& rects);
   TexPool::iterator FindMatchingTextureFromPool(const TextureConfig& config);
   TexAddrCache::iterator GetTexCacheIter(TCacheEntry* entry);
 
@@ -413,6 +610,13 @@ private:
   void WriteEFBCopyToRAM(u8* dst_ptr, u32 width, u32 height, u32 stride,
                          std::unique_ptr<AbstractStagingTexture> staging_texture);
   void FlushEFBCopy(TCacheEntry* entry);
+  // FlushEFBCopy() plus the async/diagnostic bookkeeping of the write.
+  void WritePendingEFBCopy(TCacheEntry* entry);
+
+  static bool UseAsyncEFBCopies();
+  static u64 HashGuestRange(u32 address, u32 size);
+  void CheckDeliveredEFBCopies();
+  void UpdateEFBCopyStats();
 
   // Returns a staging texture of the maximum EFB copy size.
   std::unique_ptr<AbstractStagingTexture> GetEFBCopyStagingTexture();
@@ -423,6 +627,18 @@ private:
   bool CheckReadbackTexture(u32 width, u32 height, AbstractTextureFormat format);
   void DoSaveState(PointerWrap& p);
   void DoLoadState(PointerWrap& p);
+
+  void ApplyMaterialToCacheEntry(const VideoCommon::MaterialResource& material, TCacheEntry* entry);
+
+  RcTcacheEntry SetupCopyEntry(FramebufferManager* frame_buffer_manager,
+                               const FramebufferCopyResolvedData& resolved_data);
+  void CopyRenderTargetToVRam(RcTcacheEntry& entry, FramebufferManager* frame_buffer_manager,
+                              const FramebufferCopyResolvedData& resolved_data);
+  void CopyRenderTargetToRam(RcTcacheEntry& entry, FramebufferManager* frame_buffer_manager,
+                             u8* dst, const FramebufferCopyResolvedData& resolved_data,
+                             bool defer_write);
+  void FinalizeFramebufferCopy(RcTcacheEntry& entry,
+                               const FramebufferCopyResolvedData& resolved_data);
 
   // m_textures_by_address is the authoritive version of what's actually "in" the texture cache
   // but it's possible for invalidated TCache entries to live on elsewhere
@@ -435,6 +651,10 @@ private:
   // m_bound_textures are actually active in the current draw
   // It's valid for textures to be in here after they've been invalidated
   std::array<RcTcacheEntry, 8> m_bound_textures{};
+
+  // Overlapping entries collected during partial texture updates.
+  // Kept as a member so the buffer capacity is preserved across calls.
+  std::vector<RcTcacheEntry> m_partial_texture_update_entries;
 
   TexPool m_texture_pool;
   u64 m_last_entry_id = 0;
@@ -474,6 +694,58 @@ private:
   // so that overlapping textures are written to guest RAM in the order they are issued.
   // It's valid for textures to live be in here after they've been invalidated
   std::vector<RcTcacheEntry> m_pending_efb_copies;
+
+  // EFB copy to RAM diagnostics ([VR] EFBCopyDiagnostics) and async statistics.
+  struct DeliveredEFBCopy
+  {
+    u32 address;
+    u32 size;
+    u64 hash;
+    u32 frame;
+  };
+  // Copies written to guest RAM in the last frames, re-hashed at each sync point to see whether
+  // the game writes into a copy it has received.
+  std::vector<DeliveredEFBCopy> m_delivered_efb_copies;
+  struct EFBCopyStats
+  {
+    u32 frames = 0;
+    u32 copies = 0;
+    u32 sync_points = 0;
+    u32 pending_at_sync = 0;
+    u32 in_flight_at_sync = 0;
+    u32 late_writes = 0;
+    u64 late_us_total = 0;
+    u64 late_us_max = 0;
+    u32 forced_flushes = 0;
+    u32 conflicts = 0;
+    u32 modified_after_delivery = 0;
+    u64 bytes = 0;
+    u64 start_us = 0;
+  };
+  EFBCopyStats m_efb_copy_stats;
+  u32 m_efb_copy_frame = 0;
+  u32 m_efb_copy_events_logged = 0;
+  // XFB copies made: the game frames, for EFB copies made in the current one. From 1: an entry a
+  // savestate restored has 0.
+  u32 m_xfb_copy_count = 1;
+  // VR: a 3D draw was rendered natively in a render target since the last EFB copy.
+  bool m_vr_render_target_3d_drawn = false;
+  // VR: a 2D draw was rendered natively in a render target since the last EFB copy, and one of
+  // them sampled the eyes' views.
+  bool m_vr_render_target_2d_drawn = false;
+  bool m_vr_render_target_eye_view = false;
+
+  // VR sessions: the game's last XFB copies, for a present that runs after the next frame's
+  // first copies (dual core, with the video thread behind the CPU). Some games make those over
+  // part of the XFB buffer the present shows (Metroid Prime Trilogy: 640x480 copies into buffers
+  // 448 lines apart, and a texture copy over the tail of one), so the cache drops the XFB copy
+  // and GetXFBTexture would rebuild the frame from RAM: one layer, which a stereo session shows
+  // on the flat panel, and an older picture while the copy's own RAM write is pending. Kept until
+  // the game presents MAX_VR_RECENT_XFB_PRESENTS frames without a new XFB copy, as for a menu
+  // it composes in RAM (Rogue Leader), which then gets its RAM frames.
+  std::array<RcTcacheEntry, 2> m_vr_recent_xfb_copies;
+  u32 m_vr_presents_since_xfb_copy = 0;
+  static constexpr u32 MAX_VR_RECENT_XFB_PRESENTS = 8;
 
   // Staging texture used for readbacks.
   // We store this in the class so that the same staging texture can be used for multiple

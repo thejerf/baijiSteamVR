@@ -3,6 +3,11 @@
 
 #include "VideoCommon/GeometryShaderGen.h"
 
+#include <string>
+#include <string_view>
+
+#include <fmt/format.h>
+
 #include "Common/CommonTypes.h"
 #include "Common/EnumMap.h"
 #include "VideoCommon/DriverDetails.h"
@@ -48,7 +53,7 @@ GeometryShaderUid GetGeometryShaderUid(PrimitiveType primitive_type)
   GeometryShaderUid out;
 
   geometry_shader_uid_data* const uid_data = out.GetUidData();
-  uid_data->code_version = 37;
+  uid_data->code_version = 45;
   uid_data->primitive_type = static_cast<u32>(primitive_type);
   uid_data->numTexGens = xfmem.numTexGen.numTexGens;
 
@@ -149,6 +154,10 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       out.Write("\tuint layer : SV_RenderTargetArrayIndex;\n");
     }
     out.Write("\tfloat4 posout : SV_Position;\n");
+    // The virtual screen's pane clip (vr_clip below). D3D's VS_OUTPUT carries clipDist0/1 as
+    // TEXCOORDs here, never clipped, so the clip distances are an output of their own, last.
+    if (stereo && host_config.vr_stereo)
+      out.Write("\tfloat4 vrclip : SV_ClipDistance0;\n");
 
     out.Write("}};\n");
 
@@ -203,6 +212,37 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
               ".x, -" I_LINEPTPARAMS ".w / " I_LINEPTPARAMS ".y) * center.pos.w;\n");
   }
 
+  // A triangle on the virtual screen wholly beyond one edge of what the console shows of its draw
+  // (cvr_pane_clip: its viewport cut by its scissor, in the screen's NDC) is not drawn. The screen
+  // does not clip by itself: the parts of a menu that wait beside the game's screen (Skies of
+  // Arcadia's battle results) showed beside it. The clip distances (vr_clip below) cut the
+  // triangles across an edge.
+  if (stereo && host_config.vr_stereo && primitive_type == PrimitiveType::Triangles)
+  {
+    out.Write("\tif (" I_STEREOPARAMS ".w < -0.5f && " I_STEREOPARAMS ".w > -1.5f)\n\t{{\n");
+    out.Write("\t\tfloat4 vr_beyond = float4(0.0, 0.0, 0.0, 0.0);\n");
+    for (u32 i = 0; i < vertex_in; ++i)
+    {
+      const std::string pos = (api_type == APIType::OpenGL || api_type == APIType::Vulkan) ?
+                                  fmt::format("vs[{}].pos", i) :
+                                  fmt::format("o[{}].pos", i);
+      out.Write("\t\t{{\n");
+      out.Write("\t\t\tfloat vr_w = (abs({0}.w) > 1.0e-5) ? {0}.w : "
+                "(({0}.w < 0.0) ? -1.0e-5 : 1.0e-5);\n",
+                pos);
+      out.Write("\t\t\tfloat2 vr_ndc = {}.xy / vr_w;\n", pos);
+      out.Write("\t\t\tvr_ndc = vr_ndc * " I_VR_PANE_REMAP ".xy + " I_VR_PANE_REMAP ".zw;\n");
+      out.Write("\t\t\tvr_beyond += float4(vr_ndc.x < " I_VR_PANE_CLIP ".x ? 1.0 : 0.0, "
+                "vr_ndc.x > " I_VR_PANE_CLIP ".y ? 1.0 : 0.0, vr_ndc.y < " I_VR_PANE_CLIP
+                ".z ? 1.0 : 0.0, vr_ndc.y > " I_VR_PANE_CLIP ".w ? 1.0 : 0.0);\n");
+      out.Write("\t\t}}\n");
+    }
+    out.Write("\t\tif (vr_beyond.x > {0}.5 || vr_beyond.y > {0}.5 || vr_beyond.z > {0}.5 || "
+              "vr_beyond.w > {0}.5)\n\t\t\treturn;\n",
+              vertex_in - 1);
+    out.Write("\t}}\n");
+  }
+
   if (stereo)
   {
     // If the GPU supports invocation we don't need a for loop and can simply use the
@@ -241,6 +281,14 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
     out.Write("\tVS_OUTPUT f = o[i];\n");
   }
 
+  // What the console shows of a draw on the virtual screen (cvr_pane_clip, in the screen's NDC) as
+  // clip distances {left, right, bottom, top}, scaled like the vertex's new position so they stay
+  // linear along the triangle: the pixels beyond the pane are clipped exactly, as the multiview VS
+  // does. Vulkan clips with all four, D3D with its vrclip output, OpenGL (which enables only two
+  // clip planes) with the left and right ones.
+  if (stereo && host_config.vr_stereo)
+    out.Write("\tfloat4 vr_clip = float4(1.0, 1.0, 1.0, 1.0);\n");
+
   if (stereo)
   {
     if (host_config.vr_stereo)
@@ -270,10 +318,17 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       out.Write("\t\tfloat pane_game_ndc_z = clamp(f.pos.z / pane_game_w, -1.0, 1.0);\n");
       out.Write("\t\tfloat pane_reference_w = max(" I_HEAD_PARAMS ".w, 1.0e-4);\n");
       out.Write("\t\tfloat pane_depth_scale = max(pane_game_w / pane_reference_w, 0.001);\n");
+      // Depth strength: cvr_head_params.z = 1 - strength flattens the depth spread around the
+      // reference W (1 = the whole pane on the screen plane).
+      out.Write("\t\tif (" I_HEAD_PARAMS ".z > 0.0)\n");
+      out.Write("\t\t\tpane_depth_scale = pow(pane_depth_scale, 1.0 - " I_HEAD_PARAMS ".z);\n");
       out.Write("\t\tfloat ndc_x = f.pos.x / pane_game_w;\n");
       out.Write("\t\tfloat ndc_y = f.pos.y / pane_game_w;\n");
       out.Write("\t\tndc_x = ndc_x * " I_VR_PANE_REMAP ".x + " I_VR_PANE_REMAP ".z;\n");
       out.Write("\t\tndc_y = ndc_y * " I_VR_PANE_REMAP ".y + " I_VR_PANE_REMAP ".w;\n");
+      out.Write("\t\tvr_clip = float4(ndc_x - " I_VR_PANE_CLIP ".x, " I_VR_PANE_CLIP
+                ".y - ndc_x, ndc_y - " I_VR_PANE_CLIP ".z, " I_VR_PANE_CLIP
+                ".w - ndc_y) * pane_depth_scale;\n");
       out.Write("\t\tfloat4 panePos = float4(\n");
       out.Write("\t\t\tndc_x * " I_VR_SCREEN ".x * pane_depth_scale,\n");
       out.Write("\t\t\tndc_y * " I_VR_SCREEN ".y * pane_depth_scale,\n");
@@ -308,7 +363,7 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       if (host_config.backend_depth_clamp)
       {
         if (api_type == APIType::Vulkan || api_type == APIType::OpenGL)
-          out.Write("\t\tf.clipDist0 = 1.0;\n\t\tf.clipDist1 = 1.0;\n");
+          out.Write("\t\tf.clipDist0 = vr_clip.x;\n\t\tf.clipDist1 = vr_clip.y;\n");
         else
           out.Write("\t\tf.clipDist0 = f.pos.z + f.pos.w;\n\t\tf.clipDist1 = -f.pos.z;\n");
       }
@@ -319,13 +374,21 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       out.Write("\t\tfloat4 row0 = " I_EYE_PROJ "[eye * 2 + 0];\n");
       out.Write("\t\tfloat4 row1 = " I_EYE_PROJ "[eye * 2 + 1];\n");
       out.Write("\t\tfloat4 zrow = " I_VR_EYE_Z "[eye];\n");
+      // A scene draw the game cuts with a window of its screen (Perfect Dark draws each room
+      // through its doorways, VR::GetVRSceneWindow): the planes through the game's camera
+      // and the window's edges, from the game's clip position. The world is cut where the console's
+      // scissor cut it, seen from each eye.
+      GenerateVRSceneScissorPlanes(out, "\t\t", "f.pos", true, "vr_clip");
       // Mirror the world X when the game's projection flips X (stereoparams.x = -1).
       // This must happen BEFORE the VR projection so the per-eye IPD offset (baked
       // into the projection rows' w component) is not affected — only the world
       // geometry is mirrored.  This preserves correct stereo while reversing the
-      // triangle winding to match the game's adjusted cull mode.
+      // triangle winding to match the game's adjusted cull mode.  The same for Y
+      // (stereoparams.y = -1): a projection that flips Y back from a Y-down view space.
       out.Write("\t\tfloat4 vp = f.viewPos;\n");
-      out.Write("\t\tvp.x *= " I_STEREOPARAMS ".x;\n");
+      // An orthographic draw put back in the scene (Scene handling) first.
+      GenerateVRSceneDepthPlacement(out, "\t\t", "vp");
+      out.Write("\t\tvp.xy *= " I_STEREOPARAMS ".xy;\n");
       // cstereo.z is the world-position weight: 1.0 = normal, 0.0 = skybox.  The per-eye
       // position offset (IPD + head translation) is baked into the .w component of the
       // projection rows, applied only because vp.w == 1.  Zeroing vp.w for a skybox draw drops
@@ -336,6 +399,9 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       out.Write("\t\tfloat clip_y = dot(row1, vp);\n");
       out.Write("\t\tfloat clip_w = -z_eye;\n");
       out.Write("\t\tfloat clip_z = " I_VR_DEPTH ".x * z_eye + " I_VR_DEPTH ".y;\n");
+      // A texgen that is the vertex's place on the game's screen reads each eye's layer of a
+      // screen copy where this eye sees the vertex (a reflective floor).
+      GenerateVRScreenTexGen(out, "\t\t", "f", uid_data->numTexGens);
       if (!host_config.fast_depth_calc)
         out.Write("\t\tf.clipPos = float4(clip_x, clip_y, clip_z, clip_w);\n");
       out.Write("\t\tf.pos = float4(clip_x, clip_y, clip_z, clip_w);\n");
@@ -348,12 +414,12 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       if (host_config.backend_depth_clamp)
       {
         // GL enables GL_CLIP_DISTANCE0/1 globally and Vulkan always honors the GS
-        // ClipDistance builtin, so neutralize both planes — the VR-projected position
-        // no longer matches the console clip volume they encode (post-remap z >= 0
-        // makes -f.pos.z clip every vertex). D3D routes GS clipDist through TEXCOORD
-        // semantics (never clipped), so it keeps the original expressions.
+        // ClipDistance builtin, so they take the window planes' left and right (1.0 without a
+        // window): the VR-projected position no longer matches the console clip volume they
+        // encode (post-remap z >= 0 makes -f.pos.z clip every vertex). D3D routes GS clipDist
+        // through TEXCOORD semantics (never clipped), so it keeps the original expressions.
         if (api_type == APIType::Vulkan || api_type == APIType::OpenGL)
-          out.Write("\t\tf.clipDist0 = 1.0;\n\t\tf.clipDist1 = 1.0;\n");
+          out.Write("\t\tf.clipDist0 = vr_clip.x;\n\t\tf.clipDist1 = vr_clip.y;\n");
         else
           out.Write("\t\tf.clipDist0 = f.pos.z + f.pos.w;\n\t\tf.clipDist1 = -f.pos.z;\n");
       }
@@ -414,6 +480,13 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       // Uses unrotated (raw) per-eye projection — no head rotation baked in.
       out.Write("\telse if (" I_STEREOPARAMS ".w < -1.5f)\n");
       out.Write("\t{{\n");
+      // The game's clip W. The final position is scaled by it: the same point after the divide,
+      // but a vertex behind the game's camera (W < 0) gets a negative W and the triangle is clipped
+      // there as on the console, instead of the vertex folding back in front of the view (Metroid
+      // Prime 3's minimap and hypermode visor streaked across the view). Textures also follow the
+      // game's perspective. Orthographic draws have W = 1: unchanged.
+      out.Write("\t\tfloat vr_game_w = (abs(f.pos.w) > 1.0e-5) ? f.pos.w : "
+                "((f.pos.w < 0.0) ? -1.0e-5 : 1.0e-5);\n");
       if (api_type == APIType::Vulkan)
       {
         // Vulkan only guards the divide (w ~ 0 gives NaN/Inf and vanishing geometry);
@@ -450,6 +523,7 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       // Park the geometry mid-range; the real depth comes from the PS export (Exact Screen
       // Depth), with the tiny game-z term left as the legacy fallback ordering.
       out.Write("\t\tf.pos.z = f.pos.w * (0.5 + ndc_z_clamped * 0.0001);\n");
+      out.Write("\t\tf.pos *= vr_game_w;\n");
       if (!host_config.fast_depth_calc)
         out.Write("\t\tf.clipPos = f.pos;\n");
       if (!host_config.backend_clip_control)
@@ -476,6 +550,9 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       // then re-project through the per-eye HMD projection (world-fixed).
       out.Write("\telse if (" I_STEREOPARAMS ".w < -0.5f)\n");
       out.Write("\t{{\n");
+      // Scaled by the game's clip W like the head-locked branch above.
+      out.Write("\t\tfloat vr_game_w = (abs(f.pos.w) > 1.0e-5) ? f.pos.w : "
+                "((f.pos.w < 0.0) ? -1.0e-5 : 1.0e-5);\n");
       if (api_type == APIType::Vulkan)
       {
         // Vulkan only guards the divide (w ~ 0 gives NaN/Inf and vanishing geometry);
@@ -497,6 +574,9 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       // {1,1,0,0} for normal fullscreen draws.
       out.Write("\t\tndc_x = ndc_x * " I_VR_PANE_REMAP ".x + " I_VR_PANE_REMAP ".z;\n");
       out.Write("\t\tndc_y = ndc_y * " I_VR_PANE_REMAP ".y + " I_VR_PANE_REMAP ".w;\n");
+      out.Write("\t\tvr_clip = float4(ndc_x - " I_VR_PANE_CLIP ".x, " I_VR_PANE_CLIP
+                ".y - ndc_x, ndc_y - " I_VR_PANE_CLIP ".z, " I_VR_PANE_CLIP
+                ".w - ndc_y) * vr_game_w;\n");
       out.Write("\t\tfloat ndc_z_clamped = clamp(ndc_z, -1.0, 1.0);\n");
       // cvr_screen = {half_w, half_h, distance, ortho_layer}
       out.Write("\t\tfloat4 screenPos = float4(\n");
@@ -520,6 +600,9 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
       // (cvr_depth.y = Element Depth). With Exact Screen Depth on (the default) the PS overwrites
       // this with the game's original depth value; this remains as the legacy fallback.
       out.Write("\t\tf.pos.z = f.pos.w * (0.5 + ndc_z_clamped * " I_VR_DEPTH ".y);\n");
+      out.Write("\t\tf.pos *= vr_game_w;\n");
+      if (!host_config.fast_depth_calc)
+        out.Write("\t\tf.clipPos *= vr_game_w;\n");
       if (!host_config.backend_clip_control)
         out.Write("\t\tf.pos.z = f.pos.z * 2.0 - f.pos.w;\n");
       out.Write("\t\tf.pos.xy *= sign(" I_VR_PIXELCENTER ".xy * float2(1.0, -1.0));\n");
@@ -532,10 +615,19 @@ ShaderCode GenerateGeometryShaderCode(APIType api_type, const ShaderHostConfig& 
         // makes -f.pos.z clip every vertex). D3D routes GS clipDist through TEXCOORD
         // semantics (never clipped), so it keeps the original expressions.
         if (api_type == APIType::Vulkan || api_type == APIType::OpenGL)
-          out.Write("\t\tf.clipDist0 = 1.0;\n\t\tf.clipDist1 = 1.0;\n");
+          out.Write("\t\tf.clipDist0 = vr_clip.x;\n\t\tf.clipDist1 = vr_clip.y;\n");
         else
           out.Write("\t\tf.clipDist0 = f.pos.z + f.pos.w;\n\t\tf.clipDist1 = -f.pos.z;\n");
       }
+      out.Write("\t}}\n");
+
+      // Fullscreen, moved in each eye (cstereo.w == 0.25, PerEyeScreenCopies): a block of the
+      // scene the game copied and draws back in place, where that eye sees it. The eye's NDC
+      // offset is ceye_proj[eye * 2].xy, in the console's convention like the VS's position.
+      out.Write("\telse if (" I_STEREOPARAMS ".w > 0.125f)\n");
+      out.Write("\t{{\n");
+      out.Write("\t\tf.pos.xy += " I_EYE_PROJ "[eye * 2].xy * sign(" I_VR_PIXELCENTER
+                ".xy * float2(1.0, -1.0)) * f.pos.w;\n");
       out.Write("\t}}\n");
     }
     else
@@ -631,6 +723,7 @@ static void EmitVertex(ShaderCode& out, const ShaderHostConfig& host_config,
   if (wireframe && first_vertex)
     out.Write("\tif (i == 0) first = {};\n", vertex);
 
+  const bool vr_clip_open = std::string_view(vertex) == "first";
   if (api_type == APIType::OpenGL || api_type == APIType::Vulkan)
   {
     // Vulkan NDC space has Y pointing down (right-handed NDC space).
@@ -643,6 +736,15 @@ static void EmitVertex(ShaderCode& out, const ShaderHostConfig& host_config,
     {
       out.Write("\tgl_ClipDistance[0] = {}.clipDist0;\n", vertex);
       out.Write("\tgl_ClipDistance[1] = {}.clipDist1;\n", vertex);
+      // The pane clip's bottom and top edges (its left and right ones are clipDist0/1). The
+      // wireframe's closing vertex is emitted outside the vertex's scope: left open.
+      if (api_type == APIType::Vulkan && stereo && host_config.vr_stereo)
+      {
+        out.Write("{}", vr_clip_open ?
+                            "\tgl_ClipDistance[2] = 1.0;\n\tgl_ClipDistance[3] = 1.0;\n" :
+                            "\tgl_ClipDistance[2] = vr_clip.z;\n"
+                            "\tgl_ClipDistance[3] = vr_clip.w;\n");
+      }
     }
     AssignVSOutputMembers(out, "ps", vertex, uid_data->numTexGens, host_config);
   }
@@ -650,6 +752,8 @@ static void EmitVertex(ShaderCode& out, const ShaderHostConfig& host_config,
   {
     out.Write("\tps.o = {};\n", vertex);
     out.Write("\tps.posout = {}.pos;\n", vertex);
+    if (stereo && host_config.vr_stereo)
+      out.Write("\tps.vrclip = {};\n", vr_clip_open ? "float4(1.0, 1.0, 1.0, 1.0)" : "vr_clip");
   }
 
   if (stereo)

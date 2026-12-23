@@ -24,6 +24,7 @@
 
 #include <future>
 #include <optional>
+#include <utility>
 #include <variant>
 
 #if defined(__unix__) || defined(__unix) || defined(__APPLE__)
@@ -43,6 +44,9 @@
 #include "Common/WindowSystemInfo.h"
 
 #include "Core/AchievementManager.h"
+#ifdef ENABLE_VR
+#include "Core/AgentServer/AgentServer.h"
+#endif
 #include "Core/Boot/Boot.h"
 #include "Core/BootManager.h"
 #include "Core/CommonTitles.h"
@@ -99,6 +103,7 @@
 #include "DolphinQt/FIFO/FIFOPlayerWindow.h"
 #include "DolphinQt/FrameFlatModeInputWarningDialog.h"
 #include "DolphinQt/GCMemcardManager.h"
+#include "DolphinQt/GameCount.h"
 #include "DolphinQt/GameList/GameList.h"
 #include "DolphinQt/Host.h"
 #include "DolphinQt/HotkeyScheduler.h"
@@ -127,6 +132,10 @@
 #include "DolphinQt/TAS/WiiTASInputWindow.h"
 #include "DolphinQt/ToolBar.h"
 #include "DolphinQt/WiiUpdate.h"
+#include "DolphinQt/WiimoteMotionTester/WiimoteMotionTesterWindow.h"
+#ifdef ENABLE_VR
+#include "DolphinQt/IssueReport/IssueReportWindow.h"
+#endif
 
 #include "UICommon/DiscordPresence.h"
 #include "UICommon/GameFile.h"
@@ -197,7 +206,9 @@ static WindowSystemInfo GetWindowSystemInfo(QWindow* window)
   wsi.render_surface = wsi.render_window;
 #else
   QPlatformNativeInterface* pni = QGuiApplication::platformNativeInterface();
-  wsi.display_connection = pni->nativeResourceForWindow("display", window);
+  wsi.display_connection = wsi.type == WindowSystemType::Wayland ?
+                               pni->nativeResourceForIntegration("wl_display") :
+                               pni->nativeResourceForWindow("display", window);
   if (wsi.type == WindowSystemType::Wayland)
     wsi.render_window = window ? pni->nativeResourceForWindow("surface", window) : nullptr;
   else
@@ -209,7 +220,7 @@ static WindowSystemInfo GetWindowSystemInfo(QWindow* window)
   return wsi;
 }
 
-static std::vector<std::string> StringListToStdVector(QStringList list)
+static std::vector<std::string> StringListToStdVector(const QStringList& list)
 {
   std::vector<std::string> result;
   result.reserve(list.size());
@@ -272,6 +283,32 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
   InitCoreCallbacks();
 
   NetPlayInit();
+
+#ifdef ENABLE_VR
+  // Off unless enabled in the VR settings; follows the setting from here on.
+  AgentServer::Server::GetInstance().ApplyConfig();
+  // Codes the agent writes reach the cheat code lists (called on a tool call's thread).
+  AgentServer::Server::GetInstance().SetGameCodesChangedCallback([](const std::string& game_id) {
+    QueueOnObject(&Settings::Instance(), [game_id] {
+      Settings::Instance().NotifyGameCodesChanged(QString::fromStdString(game_id));
+    });
+  });
+  // The agent's boot, stop and quit tools (called on a tool call's thread).
+  AgentServer::Server::FrontendActions agent_actions;
+  agent_actions.boot = [this](const std::string& path) {
+    QueueOnObject(this, [this, path] { StartGame(path, ScanForSecondDisc::Yes); });
+  };
+  agent_actions.stop = [this](bool force) {
+    QueueOnObject(this, [this, force] { StopForAgent(force); });
+  };
+  // After a moment, so the server sends its answer before Dolphin closes.
+  agent_actions.quit = [this](bool force) {
+    QueueOnObject(this, [this, force] {
+      QTimer::singleShot(300, this, [this, force] { QuitForAgent(force); });
+    });
+  };
+  AgentServer::Server::GetInstance().SetFrontendActions(std::move(agent_actions));
+#endif
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   AchievementManager::GetInstance().Init(reinterpret_cast<void*>(winId()));
@@ -347,6 +384,12 @@ MainWindow::MainWindow(Core::System& system, std::unique_ptr<BootParameters> boo
 
 MainWindow::~MainWindow()
 {
+#ifdef ENABLE_VR
+  AgentServer::Server::GetInstance().SetGameCodesChangedCallback(nullptr);
+  AgentServer::Server::GetInstance().SetFrontendActions({});
+  AgentServer::Server::GetInstance().Shutdown();
+#endif
+
   // Shut down NetPlay first to avoid race condition segfault
   Settings::Instance().ResetNetPlayClient();
   Settings::Instance().ResetNetPlayServer();
@@ -463,6 +506,7 @@ void MainWindow::CreateComponents()
   m_menu_bar = new MenuBar(this);
   m_tool_bar = new ToolBar(this);
   m_search_bar = new SearchBar(this);
+  m_game_count = new GameCount(this);
   m_game_list = new GameList(this);
   m_render_widget = new RenderWidget;
   m_stack = new QStackedWidget(this);
@@ -486,7 +530,7 @@ void MainWindow::CreateComponents()
   m_code_widget = new CodeWidget(this);
   m_assembler_widget = new AssemblerWidget(this);
 
-  const auto request_watch = [this](QString name, u32 addr) {
+  const auto request_watch = [this](const QString& name, u32 addr) {
     m_watch_widget->AddWatch(name, addr);
   };
   const auto request_breakpoint = [this](u32 addr) { m_breakpoint_widget->AddBP(addr); };
@@ -583,6 +627,9 @@ void MainWindow::ConnectMenuBar()
   connect(m_menu_bar, &MenuBar::ShowWiiSpeakWindow, this, &MainWindow::ShowWiiSpeakWindow);
   connect(m_menu_bar, &MenuBar::ShowLogitechMicWindow, this, &MainWindow::ShowLogitechMicWindow);
   connect(m_menu_bar, &MenuBar::ConnectWiiRemote, this, &MainWindow::OnConnectWiiRemote);
+  connect(m_menu_bar, &MenuBar::ShowWiimoteMotionTester, this,
+          &MainWindow::ShowWiimoteMotionTester);
+  connect(m_menu_bar, &MenuBar::ShowIssueReport, this, [this] { ShowIssueReport(false); });
 
 #ifdef USE_RETRO_ACHIEVEMENTS
   connect(m_menu_bar, &MenuBar::ShowAchievementsWindow, this, &MainWindow::ShowAchievementsWindow);
@@ -634,6 +681,9 @@ void MainWindow::ConnectHotkeys()
           &MainWindow::RequestStopFromEmulation);
   connect(m_hotkey_scheduler, &HotkeyScheduler::ResetHotkey, this, &MainWindow::Reset);
   connect(m_hotkey_scheduler, &HotkeyScheduler::ScreenShotHotkey, this, &MainWindow::ScreenShot);
+  connect(m_hotkey_scheduler, &HotkeyScheduler::IssueReportHotkey, this,
+          [this] { ShowIssueReport(true); });
+  connect(m_hotkey_scheduler, &HotkeyScheduler::RecordIssueHotkey, this, &MainWindow::RecordIssue);
   connect(m_hotkey_scheduler, &HotkeyScheduler::FullScreenHotkey, this, &MainWindow::FullScreen);
 
   connect(m_hotkey_scheduler, &HotkeyScheduler::StateLoadSlot, this, &MainWindow::StateLoadSlotAt);
@@ -754,9 +804,30 @@ void MainWindow::ConnectStack()
 
   layout->addWidget(m_game_list);
   layout->addWidget(m_search_bar);
+  layout->addWidget(m_game_count);
+  layout->setSpacing(0);
   layout->setContentsMargins(0, 0, 0, 0);
 
   connect(m_search_bar, &SearchBar::Search, m_game_list, &GameList::SetSearchTerm);
+  connect(m_game_list, &GameList::GameCountUpdated, m_game_count, &GameCount::OnGameCountUpdated);
+
+  m_game_list->UpdateGameCount();
+
+  const auto update_spacing = [this](const bool game_count_is_visible) {
+    // The bottom margin of the search bar and the top margin of the game count are both suitable
+    // when the other widget is hidden, but when both are visible the gap created by the combination
+    // is too large. To fix this we set the bottom margin of the search bar to 0 when the game count
+    // is visible and set it to the top margin when the game count is hidden.
+    m_game_count->setVisible(game_count_is_visible);
+    auto* const search_layout = m_search_bar->layout();
+    QMargins search_margins = search_layout->contentsMargins();
+    const int new_bottom_margin = game_count_is_visible ? 0 : search_margins.top();
+    search_margins.setBottom(new_bottom_margin);
+    search_layout->setContentsMargins(search_margins);
+  };
+  update_spacing(Settings::Instance().IsGameCountVisible());
+
+  connect(&Settings::Instance(), &Settings::GameCountVisibilityChanged, update_spacing);
 
   m_stack->addWidget(widget);
 
@@ -975,6 +1046,9 @@ bool MainWindow::RequestStopInternal(bool from_emulation)
     FullScreen();
 
   bool confirm_on_stop = Config::Get(Config::MAIN_CONFIRM_ON_STOP);
+#ifdef ENABLE_VR
+  confirm_on_stop = confirm_on_stop && !m_stop_without_confirmation;
+#endif
 #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
   confirm_on_stop = confirm_on_stop || AchievementManager::GetInstance().CheckForModifications();
 #endif  // RC_CLIENT_SUPPORTS_RAINTEGRATION
@@ -1119,6 +1193,28 @@ void MainWindow::ForceStop()
   Core::Stop(m_system);
 }
 
+#ifdef ENABLE_VR
+void MainWindow::StopForAgent(bool force)
+{
+  if (force && !Core::IsUninitialized(m_system))
+  {
+    OnStopRecording();
+    ForceStop();
+    return;
+  }
+  m_stop_without_confirmation = true;
+  RequestStop();
+  m_stop_without_confirmation = false;
+}
+
+void MainWindow::QuitForAgent(bool force)
+{
+  // OnStopComplete closes Dolphin once emulation is shut down (at once when no game runs).
+  m_exit_requested = true;
+  StopForAgent(force);
+}
+#endif
+
 void MainWindow::Reset()
 {
   auto& movie = m_system.GetMovie();
@@ -1258,6 +1354,19 @@ void MainWindow::StartGame(std::unique_ptr<BootParameters>&& parameters)
 
   // We need the render widget before booting.
   ShowRenderWidget();
+
+#ifdef ENABLE_VR
+  // For the agent server's restart_game.
+  if (parameters)
+  {
+    std::string boot_path;
+    if (const auto* disc = std::get_if<BootParameters::Disc>(&parameters->parameters))
+      boot_path = disc->path;
+    else if (const auto* exe = std::get_if<BootParameters::Executable>(&parameters->parameters))
+      boot_path = exe->path;
+    AgentServer::Server::GetInstance().SetLastBootPath(std::move(boot_path));
+  }
+#endif
 
   // Boot up, show an error if it fails to load the game.
   if (!BootManager::BootCore(m_system, std::move(parameters),
@@ -1413,6 +1522,57 @@ void MainWindow::ShowFreeLookWindow()
   m_freelook_window->show();
   m_freelook_window->raise();
   m_freelook_window->activateWindow();
+}
+
+void MainWindow::ShowWiimoteMotionTester()
+{
+  if (!m_wiimote_motion_tester)
+  {
+    m_wiimote_motion_tester = new WiimoteMotionTesterWindow(this);
+    InstallHotkeyFilter(m_wiimote_motion_tester);
+  }
+
+  m_wiimote_motion_tester->show();
+  m_wiimote_motion_tester->raise();
+  m_wiimote_motion_tester->activateWindow();
+}
+
+void MainWindow::RecordIssue()
+{
+#ifdef ENABLE_VR
+  CreateIssueReportWindow();
+  // The window stays hidden while recording, and shows itself with the capture.
+  m_issue_report->ToggleRecording();
+#endif
+}
+
+void MainWindow::CreateIssueReportWindow()
+{
+#ifdef ENABLE_VR
+  if (m_issue_report)
+    return;
+  // The Saved Reports tab starts a report's game from the game list for a retest.
+  m_issue_report = new IssueReportWindow(
+      m_game_list->GetGameListModel(),
+      [this](const std::string& path, std::unique_ptr<BootSessionData> boot_session_data) {
+        StartGame(path, ScanForSecondDisc::Yes, std::move(boot_session_data));
+      },
+      this);
+  InstallHotkeyFilter(m_issue_report);
+#endif
+}
+
+void MainWindow::ShowIssueReport(bool capture)
+{
+#ifdef ENABLE_VR
+  CreateIssueReportWindow();
+
+  m_issue_report->show();
+  m_issue_report->raise();
+  m_issue_report->activateWindow();
+  if (capture)
+    m_issue_report->StartCapture();
+#endif
 }
 
 void MainWindow::ShowSettingsWindow()
@@ -1940,20 +2100,24 @@ void MainWindow::OnImportNANDBackup()
     return;
 
   ParallelProgressDialog dialog(this);
-  dialog.GetRaw()->setMinimum(0);
-  dialog.GetRaw()->setMaximum(0);
-  dialog.GetRaw()->setLabelText(tr("Importing NAND backup"));
-  dialog.GetRaw()->setCancelButton(nullptr);
-
-  auto beginning = QDateTime::currentDateTime().toMSecsSinceEpoch();
+  dialog.GetRaw()->setWindowTitle(tr("Importing NAND backup"));
 
   std::future<void> result = std::async(std::launch::async, [&] {
     DiscIO::NANDImporter().ImportNANDBin(
         file.toStdString(),
-        [&dialog, beginning] {
-          dialog.SetLabelText(
-              tr("Importing NAND backup\n Time elapsed: %1s")
-                  .arg((QDateTime::currentDateTime().toMSecsSinceEpoch() - beginning) / 1000));
+        [&dialog](DiscIO::NANDImporter::Step step, u32 cur, u32 max) {
+          switch (step)
+          {
+          case DiscIO::NANDImporter::Step::Loading:
+            dialog.SetLabelText(tr("Loading NAND..."));
+            break;
+          case DiscIO::NANDImporter::Step::Extracting:
+            dialog.SetLabelText(tr("Extracting NAND..."));
+            break;
+          }
+          dialog.SetValue(cur);
+          dialog.SetMaximum(max);
+          return dialog.WasCanceled();
         },
         [this] {
           std::optional<std::string> keys_file = RunOnObject(this, [this] {

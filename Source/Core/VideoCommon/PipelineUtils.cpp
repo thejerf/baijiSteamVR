@@ -65,7 +65,8 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
 
   const bool benefits_from_ps_dual_source_off =
       (!g_backend_info.bSupportsDualSourceBlend && g_backend_info.bSupportsFramebufferFetch) ||
-      DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DUAL_SOURCE_BLENDING);
+      DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DUAL_SOURCE_BLENDING) ||
+      g_ActiveConfig.PruneUnusedDualSourceOutputs();
   if (benefits_from_ps_dual_source_off && !blend.RequiresDualSrc())
   {
     // Only use dual-source blending when required on drivers that don't support it very well.
@@ -138,13 +139,12 @@ GXPipelineUid ApplyDriverBugs(const GXPipelineUid& in)
     vertex_shader_uid_data* vs = out.vs_uid.GetUidData();
     const PortableVertexDeclaration& decl = out.vertex_format->GetVertexDeclaration();
     vs->position_has_3_elems = decl.position.components >= 3;
-    vs->texcoord_elem_count = 0;
     for (int i = 0; i < 8; i++)
     {
       if (decl.texcoords[i].enable)
       {
         ASSERT(decl.texcoords[i].components <= 3);
-        vs->texcoord_elem_count |= decl.texcoords[i].components << (i * 2);
+        vs->texGenInfo[i].texcoord_elem_count = decl.texcoords[i].components;
       }
     }
     out.vertex_format = nullptr;

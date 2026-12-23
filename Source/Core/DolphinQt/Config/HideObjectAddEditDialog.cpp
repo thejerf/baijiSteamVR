@@ -17,9 +17,14 @@
 #include <QPushButton>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QTimer>
 #include <QVBoxLayout>
 
+#include "Core/Config/MainSettings.h"
 #include "VideoCommon/HideObjectEngine.h"
+#ifdef ENABLE_VR
+#include "VideoCommon/VR/DrawPick.h"
+#endif
 
 namespace
 {
@@ -218,6 +223,9 @@ HideObjectAddEditDialog::HideObjectAddEditDialog(
 
   setWindowTitle(m_is_edit ? tr("Edit Hide Object Code") : tr("Add Hide Object Code"));
   setMinimumWidth(560);
+  // Modal for its parent windows only: a game in its own window stays clickable, for Pick on
+  // Screen and to watch the code's effect.
+  setWindowModality(Qt::WindowModal);
 
   CreateWidgets();
   ConnectWidgets();
@@ -249,6 +257,19 @@ void HideObjectAddEditDialog::CreateWidgets()
   entry_button_layout->addWidget(m_entry_add);
   entry_button_layout->addWidget(m_entry_remove);
   entry_button_layout->addStretch();
+#ifdef ENABLE_VR
+  m_pick_button = new QPushButton(tr("Pick on Screen"));
+  m_pick_button->setToolTip(
+      tr("Then click an object in the game window: the code lines are made from the start of "
+         "its vertex data, and hide it. The game must be running in its own window."));
+  entry_button_layout->addWidget(m_pick_button);
+  m_pick_label = new QLabel;
+  m_pick_label->setWordWrap(true);
+  // Shown once there is something to say.
+  m_pick_label->hide();
+  m_pick_timer = new QTimer(this);
+  m_pick_timer->setInterval(100);
+#endif
 
   auto* type_label = new QLabel(tr("Size:"));
   m_type_combo = new QComboBox;
@@ -297,6 +318,9 @@ void HideObjectAddEditDialog::CreateWidgets()
 
   auto* layout = new QVBoxLayout{this};
   layout->addLayout(grid);
+#ifdef ENABLE_VR
+  layout->addWidget(m_pick_label);
+#endif
   layout->addWidget(button_box);
 
   connect(button_box, &QDialogButtonBox::accepted, this, &HideObjectAddEditDialog::OnAccept);
@@ -320,6 +344,62 @@ void HideObjectAddEditDialog::ConnectWidgets()
           &HideObjectAddEditDialog::OnRemoveEntryClicked);
   connect(m_up_button, &QPushButton::clicked, this, &HideObjectAddEditDialog::OnUpClicked);
   connect(m_down_button, &QPushButton::clicked, this, &HideObjectAddEditDialog::OnDownClicked);
+#ifdef ENABLE_VR
+  connect(m_pick_button, &QPushButton::clicked, this, &HideObjectAddEditDialog::OnPickClicked);
+  connect(m_pick_timer, &QTimer::timeout, this, &HideObjectAddEditDialog::CheckPickResult);
+#endif
+}
+
+void HideObjectAddEditDialog::ShowPickStatus(const QString& text)
+{
+  m_pick_label->setText(text);
+  m_pick_label->show();
+}
+
+void HideObjectAddEditDialog::OnPickClicked()
+{
+#ifdef ENABLE_VR
+  if (Config::Get(Config::MAIN_RENDER_TO_MAIN))
+  {
+    ShowPickStatus(tr("The game is in the main window, which this window blocks: turn off "
+                      "Render to Main Window (Interface settings) to pick from here."));
+    return;
+  }
+  m_pick_serial = VR::DrawPick::GetLastResult().serial;
+  VR::DrawPick::ArmClick(VR::DrawPick::Target::HideCode);
+  ShowPickStatus(tr("Click the object in the game window."));
+  m_pick_timer->start();
+#endif
+}
+
+void HideObjectAddEditDialog::CheckPickResult()
+{
+#ifdef ENABLE_VR
+  const VR::DrawPick::Result pick = VR::DrawPick::GetLastResult();
+  if (pick.serial == m_pick_serial)
+    return;
+  m_pick_serial = pick.serial;
+  if (pick.target != VR::DrawPick::Target::HideCode)
+    return;
+  m_pick_timer->stop();
+  ShowPickStatus(QString::fromStdString(pick.message));
+  if (!pick.ok || pick.hide_entries.empty())
+    return;
+
+  m_result.entries = pick.hide_entries;
+  m_entry_enabled.assign(m_result.entries.size(), true);
+  m_current_entry_index = 0;
+  m_current_entry = m_result.entries[0];
+  {
+    const QSignalBlocker blocker(m_type_combo);
+    m_type_combo->setCurrentIndex(static_cast<int>(m_current_entry.type));
+  }
+  if (m_name_edit->text().trimmed().isEmpty() && pick.draw)
+    m_name_edit->setText(tr("Picked Draw %1").arg(pick.draw->index));
+  UpdateEntryList();
+  UpdateValueDisplay();
+  ApplyTemporarily();
+#endif
 }
 
 void HideObjectAddEditDialog::UpdateEntryList()

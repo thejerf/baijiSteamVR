@@ -53,11 +53,24 @@ public:
   // VR passthrough coverage for the next draw: 1.0 = opaque coverage,
   // a Passthrough element override's opacity otherwise.
   void SetVRPassthroughAlpha(float alpha);
+  float GetVRPassthroughAlpha() const { return constants.vr_passthrough_alpha; }
   // Exact virtual-screen depth export: mirrors the host viewport depth range programmed by
   // BPFunctions::SetScissorAndViewport so the PS can reproduce the fixed-function transform.
   void SetVRScreenDepthRange(float near_depth, float far_depth);
+  // Draw-ID pass (VR::AgentCapture): the index of the draw being rendered.
+  void SetVRDrawId(u32 id);
+  // Sky as Passthrough: each eye's horizon line in framebuffer pixels (.w 1), or none.
+  void SetVRSkyHorizon(const std::array<float4, 2>& lines);
+  void ClearVRSkyHorizon();
+  // Sky as Passthrough: whether the draw is a 2D tint over the whole frame (vr_coverage_tint).
+  void SetVRCoverageTint(bool tint);
+  // The host viewport BPFunctions::SetScissorAndViewport set last (x, y, width, height in
+  // framebuffer pixels): the CPU maps the horizon from clip space to pixels with it.
+  void SetVRViewport(float x, float y, float width, float height);
+  const std::array<float, 4>& GetVRViewport() const { return m_vr_viewport; }
 
   PixelShaderConstants constants{};
+  std::array<float, 4> m_vr_viewport{};
   bool dirty = false;
 
   // Constants for custom shaders

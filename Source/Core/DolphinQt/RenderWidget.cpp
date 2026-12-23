@@ -3,6 +3,8 @@
 
 #include "DolphinQt/RenderWidget.h"
 
+#include <cmath>
+
 #include <QApplication>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -17,6 +19,10 @@
 #include <QTimer>
 #include <QWindow>
 
+#ifdef BAIJI_STEAMVR
+#include <qpa/qplatformnativeinterface.h>
+#endif
+
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
 #include "Core/State.h"
@@ -30,9 +36,15 @@
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 
 #include "VideoCommon/Present.h"
+#ifdef ENABLE_VR
+#include "VideoCommon/OnScreenDisplay.h"
+#include "VideoCommon/VR/DisplayRefresh.h"
+#include "VideoCommon/VR/DrawPick.h"
+#include "VideoCommon/VideoConfig.h"
+#endif
 
 #ifdef _WIN32
-#include <Windows.h>
+#include <windows.h>
 #include <dwmapi.h>
 #endif
 
@@ -356,8 +368,46 @@ void RenderWidget::SetWaitingForMessageBox(bool waiting_for_message_box)
   }
 }
 
+static bool IsWayland()
+{
+  return QGuiApplication::platformName() == QStringLiteral("wayland");
+}
+
+void* RenderWidget::GetRenderHandle() const
+{
+#ifdef BAIJI_STEAMVR
+  // winId() is not a native handle on Wayland.
+  if (IsWayland())
+  {
+    QWindow* const handle = windowHandle();
+    return handle ? QGuiApplication::platformNativeInterface()->nativeResourceForWindow("surface",
+                                                                                        handle) :
+                    nullptr;
+  }
+#endif
+  return reinterpret_cast<void*>(winId());
+}
+
 bool RenderWidget::event(QEvent* event)
 {
+#ifdef ENABLE_VR
+  // The click a hunter armed is the pick's, not the game's or the on-screen UI's.
+  if (event->type() == QEvent::MouseButtonPress &&
+      static_cast<const QMouseEvent*>(event)->button() == Qt::LeftButton &&
+      VR::DrawPick::IsClickArmed())
+  {
+    PickAt(static_cast<const QMouseEvent*>(event)->position());
+    return true;
+  }
+  // Frame interpolation on a monitor follows the refresh rate of the screen the game is on (where
+  // it cannot read the display's own).
+  if (event->type() == QEvent::Show || event->type() == QEvent::Move ||
+      event->type() == QEvent::ScreenChangeInternal)
+  {
+    if (const QWindow* handle = window()->windowHandle(); handle && handle->screen())
+      VR::SetHostRefreshRate(handle->screen()->refreshRate());
+  }
+#endif
   PassEventToPresenter(event);
 
   switch (event->type())
@@ -403,7 +453,7 @@ bool RenderWidget::event(QEvent* event)
     }
     break;
   case QEvent::WinIdChange:
-    emit HandleChanged(reinterpret_cast<void*>(winId()));
+    emit HandleChanged(GetRenderHandle());
     break;
   case QEvent::Show:
     // Don't do if "stay on top" changed (or was true)
@@ -467,21 +517,31 @@ bool RenderWidget::event(QEvent* event)
     SetCursorLocked(m_cursor_locked);
     break;
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+  case QEvent::DevicePixelRatioChange:
+#else
   // According to https://bugreports.qt.io/browse/QTBUG-95925 the recommended practice for
   // handling DPI change is responding to paint events
   case QEvent::Paint:
+#endif
   case QEvent::Resize:
   {
     SetCursorLocked(m_cursor_locked);
 
-    const QResizeEvent* se = static_cast<QResizeEvent*>(event);
-    QSize new_size = se->size();
-
     QScreen* screen = window()->windowHandle()->screen();
 
-    const float dpr = screen->devicePixelRatio();
-    const int width = new_size.width() * dpr;
-    const int height = new_size.height() * dpr;
+    // With fractional scaling on Wayland only the window knows its scale; the screen's is rounded.
+    const float dpr = IsWayland() ? window()->windowHandle()->devicePixelRatio() :
+                                    screen->devicePixelRatio();
+    int width = m_last_window_width;
+    int height = m_last_window_height;
+
+    if (event->type() == QEvent::Resize)
+    {
+      QSize new_size = static_cast<QResizeEvent*>(event)->size();
+      width = new_size.width();
+      height = new_size.height();
+    }
 
     if (m_last_window_width != width || m_last_window_height != height ||
         m_last_window_scale != dpr)
@@ -489,6 +549,8 @@ bool RenderWidget::event(QEvent* event)
       m_last_window_width = width;
       m_last_window_height = height;
       m_last_window_scale = dpr;
+      VideoCommon::Presenter::SetHostSurfaceSize(static_cast<int>(std::lround(width * dpr)),
+                                                 static_cast<int>(std::lround(height * dpr)));
       emit SizeChanged(width, height);
     }
     break;
@@ -509,6 +571,60 @@ bool RenderWidget::event(QEvent* event)
     break;
   }
   return QWidget::event(event);
+}
+
+void RenderWidget::PickAt(const QPointF& position)
+{
+#ifdef ENABLE_VR
+  const std::optional<VR::DrawPick::Target> target = VR::DrawPick::TakeArmedClick();
+  if (!target || !g_presenter)
+    return;
+
+  using Layout = VR::DrawPick::WindowLayout;
+  Layout layout = Layout::Mono;
+  switch (g_ActiveConfig.stereo_mode)
+  {
+  case StereoMode::SideBySide:
+    layout = Layout::SideBySide;
+    break;
+  case StereoMode::TopAndBottom:
+    layout = Layout::TopAndBottom;
+    break;
+  case StereoMode::OpenXR:
+    switch (g_ActiveConfig.vr_mirror_view)
+    {
+    case OpenXRMirrorView::LeftEye:
+      layout = Layout::LeftEye;
+      break;
+    case OpenXRMirrorView::RightEye:
+      layout = Layout::RightEye;
+      break;
+    case OpenXRMirrorView::None:
+      OSD::AddMessage("Pick: the window shows no eye (VR Mirror View is None)",
+                      OSD::Duration::NORMAL);
+      return;
+    default:
+      layout = Layout::SideBySide;
+      break;
+    }
+    break;
+  default:
+    break;
+  }
+
+  // Backbuffer pixels, as SetMousePos gives the presenter.
+  const float scale = devicePixelRatio();
+  const std::optional<VR::DrawPick::ImagePoint> point = VR::DrawPick::MapWindowPoint(
+      g_presenter->GetTargetRectangle(), g_presenter->GetBackbufferWidth(),
+      g_presenter->GetBackbufferHeight(), layout, static_cast<float>(position.x()) * scale,
+      static_cast<float>(position.y()) * scale);
+  if (!point)
+  {
+    OSD::AddMessage("Pick: click on the game's picture", OSD::Duration::NORMAL);
+    return;
+  }
+  VR::DrawPick::Request(*target, point->layer, point->u, point->v);
+#endif
 }
 
 void RenderWidget::PassEventToPresenter(const QEvent* event)

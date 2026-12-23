@@ -8,8 +8,12 @@
 #include <cstring>
 
 #include "Common/Assert.h"
+#include "Common/Config/Config.h"
 #include "Common/Contains.h"
 #include "Common/Logging/Log.h"
+#include "Common/MsgHandler.h"
+
+#include "Core/Config/GraphicsSettings.h"
 
 #include "VideoCommon/DriverDetails.h"
 #include "VideoCommon/VideoCommon.h"
@@ -42,6 +46,7 @@ VulkanContext::PhysicalDeviceInfo::PhysicalDeviceInfo(VkPhysicalDevice device)
     // Feature/property structs for EXT extensions may only be chained when the device
     // advertises the extension.
     bool has_fdm_extension = false;
+    bool has_shading_rate_extension = false;
     {
       u32 ext_count = 0;
       if (vkEnumerateDeviceExtensionProperties(device, nullptr, &ext_count, nullptr) ==
@@ -52,9 +57,12 @@ VulkanContext::PhysicalDeviceInfo::PhysicalDeviceInfo(VkPhysicalDevice device)
         if (vkEnumerateDeviceExtensionProperties(device, nullptr, &ext_count, exts.data()) ==
             VK_SUCCESS)
         {
-          has_fdm_extension =
-              Common::Contains(exts, std::string_view{VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME},
-                               &VkExtensionProperties::extensionName);
+          const auto has_extension = [&exts](std::string_view name) {
+            return Common::Contains(exts, name, &VkExtensionProperties::extensionName);
+          };
+          has_fdm_extension = has_extension(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+          has_shading_rate_extension = has_extension(VK_NV_SHADING_RATE_IMAGE_EXTENSION_NAME) ||
+                                       has_extension(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
         }
       }
     }
@@ -133,6 +141,14 @@ VulkanContext::PhysicalDeviceInfo::PhysicalDeviceInfo(VkPhysicalDevice device)
     }
     vkGetPhysicalDeviceFeatures2(device, &features2);
     multiview = features_multiview.multiview != VK_FALSE && maxMultiviewViewCount >= 2;
+    // NVIDIA GPUs older than Turing (Maxwell, Pascal, Volta) have no multi-view hardware, and
+    // their driver renders the second view of Dolphin's stereo EFB wrongly: on a GTX 1080 (driver
+    // 582.78) the right eye showed surfaces the scene hides, sprites with garbage textures and
+    // wrong colours, even with both views given the same projection, while the geometry shader
+    // path is correct. Turing brought the multi-view hardware along with variable rate shading,
+    // whose extensions tell the two apart (the GeForce 16 series has them too).
+    multiviewWithoutHardware = properties.vendorID == 0x10DE && driverID != VK_DRIVER_ID_MESA_NVK &&
+                               !has_shading_rate_extension;
     timelineSemaphore = features_timeline_semaphore.timelineSemaphore != VK_FALSE;
     fragmentDensityMap = features_fdm.fragmentDensityMap != VK_FALSE;
     fragmentDensityMapNonSubsampled =
@@ -141,6 +157,7 @@ VulkanContext::PhysicalDeviceInfo::PhysicalDeviceInfo(VkPhysicalDevice device)
 
   memcpy(deviceName, properties.deviceName, sizeof(deviceName));
   memcpy(pipelineCacheUUID, properties.pipelineCacheUUID, sizeof(pipelineCacheUUID));
+  driverVersion = properties.driverVersion;
   vendorID = properties.vendorID;
   deviceID = properties.deviceID;
   minUniformBufferOffsetAlignment =
@@ -446,6 +463,13 @@ bool VulkanContext::SelectInstanceExtensions(
     return false;
   }
 #endif
+#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
+  if (wstype == WindowSystemType::Wayland &&
+      !AddExtension(VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME, true))
+  {
+    return false;
+  }
+#endif
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
   if (wstype == WindowSystemType::Android &&
       !AddExtension(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME, true))
@@ -544,13 +568,17 @@ void VulkanContext::PopulateBackendInfo(BackendInfo* backend_info)
   backend_info->bSupportsBPTCTextures = false;              // Dependent on features.
   backend_info->bSupportsLogicOp = false;                   // Dependent on features.
   backend_info->bSupportsLargePoints = false;               // Dependent on features.
-  backend_info->bSupportsFramebufferFetch = false;          // Dependent on OS and features.
   backend_info->bSupportsCoarseDerivatives = true;          // Assumed support.
   backend_info->bSupportsTextureQueryLevels = true;         // Assumed support.
   backend_info->bSupportsLodBiasInSampler = false;          // Dependent on OS.
   backend_info->bSupportsSettingObjectNames = false;        // Dependent on features.
   backend_info->bSupportsPartialMultisampleResolve = true;  // Assumed support.
-  backend_info->bSupportsDynamicVertexLoader = true;        // Assumed support.
+  // Ubershaders can load vertices in the shader from a storage buffer (one pipeline for every
+  // vertex format), or through vertex attributes like specialized shaders. Fetching and decoding
+  // in the shader is much slower on tile-based mobile GPUs (vertex fetch stalls), so Android
+  // takes vertex attributes by default (UberShaderNativeVertices).
+  backend_info->bSupportsDynamicVertexLoader =
+      !Config::Get(Config::GFX_UBER_SHADER_NATIVE_VERTICES);
   backend_info->bSupportsVSLinePointExpand = true;          // Assumed support.
   backend_info->bSupportsHDROutput = true;                  // Assumed support.
   backend_info->bSupportsUnrestrictedDepthRange = false;    // Dependent on features.
@@ -579,11 +607,14 @@ void VulkanContext::PopulateBackendInfoFeatures(BackendInfo* backend_info, VkPhy
       info.fragmentStoresAndAtomics;
   backend_info->bSupportsSSAA = info.sampleRateShading;
   backend_info->bSupportsLogicOp = info.logicOp;
-  backend_info->bSupportsMultiview = info.multiview;
+  // The multiview device feature stays enabled for a GPU without multi-view hardware, but no pass
+  // renders through it.
+  backend_info->bSupportsMultiview = info.multiview && !info.multiviewWithoutHardware;
   // EFB foveation renders the (non-subsampled) EFB through a fragment density map, and
   // is only wired for the multiview EFB path.
-  backend_info->bSupportsVRFoveatedEFB =
-      info.multiview && info.fragmentDensityMap && info.fragmentDensityMapNonSubsampled;
+  backend_info->bSupportsVRFoveatedEFB = backend_info->bSupportsMultiview &&
+                                         info.fragmentDensityMap &&
+                                         info.fragmentDensityMapNonSubsampled;
   backend_info->max_fragment_dual_src_attachments = info.maxFragmentDualSrcAttachments;
 #if defined(_WIN32) || defined(ANDROID)
   // Windows desktop and Quest standalone (Adreno). Not MoltenVK — its framebuffer-fetch
@@ -634,17 +665,6 @@ void VulkanContext::PopulateBackendInfoFeatures(BackendInfo* backend_info, VkPhy
   backend_info->bSupportsLargePoints =
       info.largePoints && info.pointSizeRange[0] <= 1.0f && info.pointSizeRange[1] >= 16;
 
-  std::string device_name = info.deviceName;
-  u32 vendor_id = info.vendorID;
-  bool is_moltenvk = info.driverID == VK_DRIVER_ID_MOLTENVK;
-
-  // Only Apple family GPUs support framebuffer fetch.
-  // We currently use a hacked MoltenVK to implement this, so don't attempt outside of MVK
-  if (is_moltenvk && (vendor_id == 0x106B || device_name.find("Apple") != std::string::npos))
-  {
-    backend_info->bSupportsFramebufferFetch = true;
-  }
-
   // Our usage of primitive restart appears to be broken on AMD's binary drivers.
   // Seems to be fine on GCN Gen 1-2, unconfirmed on GCN Gen 3, causes driver resets on GCN Gen 4.
   if (DriverDetails::HasBug(DriverDetails::BUG_PRIMITIVE_RESTART))
@@ -658,6 +678,14 @@ void VulkanContext::PopulateBackendInfoFeatures(BackendInfo* backend_info, VkPhy
   // Dynamic sampler indexing locks up Intel GPUs on MoltenVK/Metal
   if (DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DYNAMIC_SAMPLER_INDEXING))
     backend_info->bSupportsDynamicSamplerIndexing = false;
+
+  if (DriverDetails::HasBug(DriverDetails::BUG_BROKEN_DISCARD_WITH_EARLY_Z))
+  {
+    PanicAlertFmtT(
+        "You are attempting to use the Vulkan backend on an unsupported operating system. "
+        "To prevent visual glitches and artifacts, please use the Metal backend or update "
+        "to macOS Sonoma 14 or newer.");
+  }
 }
 
 void VulkanContext::PopulateBackendInfoMultisampleModes(BackendInfo* backend_info,
@@ -900,6 +928,7 @@ bool VulkanContext::CreateDevice(VkSurfaceKHR surface, bool enable_validation_la
     ERROR_LOG_FMT(VIDEO, "Vulkan: Failed to find an acceptable graphics queue.");
     return false;
   }
+  m_graphics_queue_properties = queue_family_properties[m_graphics_queue_family_index];
   if (surface && m_present_queue_family_index == queue_family_count)
   {
     ERROR_LOG_FMT(VIDEO, "Vulkan: Failed to find an acceptable present queue.");
@@ -1025,6 +1054,14 @@ bool VulkanContext::CreateDevice(VkSurfaceKHR surface, bool enable_validation_la
       multiview_features.multiview = VK_TRUE;
       InsertIntoChain(&features2, &multiview_features);
       m_multiview_enabled = true;
+      if (m_device_info.multiviewWithoutHardware)
+      {
+        WARN_LOG_FMT(VIDEO,
+                     "Vulkan: {} has no multi-view hardware (an NVIDIA GPU older than Turing) and "
+                     "its driver renders the second view wrongly: stereo uses the geometry "
+                     "shader, not Vulkan multiview.",
+                     m_device_info.deviceName);
+      }
     }
     if (use_timeline_semaphore)
     {
@@ -1493,12 +1530,11 @@ void VulkanContext::InitDriverDetails()
     vendor = DriverDetails::VENDOR_NVIDIA;
     driver = DriverDetails::DRIVER_NVIDIA;
   }
-  else if (vendor_id == 0x1002 || vendor_id == 0x1022 ||
-           device_name.find("AMD") != std::string::npos)
+  else if (vendor_id == 0x1002 || vendor_id == 0x1022 || device_name.contains("AMD"))
   {
     // RADV always advertises its name in the device string.
     // If not RADV, assume the AMD binary driver.
-    if (device_name.find("RADV") != std::string::npos)
+    if (device_name.contains("RADV"))
     {
       vendor = DriverDetails::VENDOR_MESA;
       driver = DriverDetails::DRIVER_R600;
@@ -1509,8 +1545,7 @@ void VulkanContext::InitDriverDetails()
       driver = DriverDetails::DRIVER_ATI;
     }
   }
-  else if (vendor_id == 0x8086 || vendor_id == 0x8087 ||
-           device_name.find("Intel") != std::string::npos)
+  else if (vendor_id == 0x8086 || vendor_id == 0x8087 || device_name.contains("Intel"))
   {
 // Apart from the driver version, Intel does not appear to provide a way to
 // differentiate between anv and the binary driver (Skylake+). Assume to be
@@ -1523,25 +1558,25 @@ void VulkanContext::InitDriverDetails()
     driver = DriverDetails::DRIVER_I965;
 #endif
   }
-  else if (vendor_id == 0x5143 || device_name.find("Adreno") != std::string::npos)
+  else if (vendor_id == 0x5143 || device_name.contains("Adreno"))
   {
     // Currently only the Qualcomm binary driver exists for Adreno.
     vendor = DriverDetails::VENDOR_QUALCOMM;
     driver = DriverDetails::DRIVER_QUALCOMM;
   }
-  else if (vendor_id == 0x13B6 || device_name.find("Mali") != std::string::npos)
+  else if (vendor_id == 0x13B6 || device_name.contains("Mali"))
   {
     // Currently only the ARM binary driver exists for Mali.
     vendor = DriverDetails::VENDOR_ARM;
     driver = DriverDetails::DRIVER_ARM;
   }
-  else if (vendor_id == 0x1010 || device_name.find("PowerVR") != std::string::npos)
+  else if (vendor_id == 0x1010 || device_name.contains("PowerVR"))
   {
     // Currently only the binary driver exists for PowerVR.
     vendor = DriverDetails::VENDOR_IMGTEC;
     driver = DriverDetails::DRIVER_IMGTEC;
   }
-  else if (device_name.find("Apple") != std::string::npos)
+  else if (device_name.contains("Apple"))
   {
     vendor = DriverDetails::VENDOR_APPLE;
     driver = DriverDetails::DRIVER_PORTABILITY;

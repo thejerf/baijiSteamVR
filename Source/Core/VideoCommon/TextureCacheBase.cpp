@@ -26,6 +26,8 @@
 #include "Common/Logging/Log.h"
 #include "Common/MathUtil.h"
 #include "Common/MemoryUtil.h"
+#include "Common/ScopeGuard.h"
+#include "Common/Timer.h"
 
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/ConfigManager.h"
@@ -40,12 +42,14 @@
 #include "VideoCommon/Assets/CustomTextureData.h"
 #include "VideoCommon/Assets/TextureAssetUtils.h"
 #include "VideoCommon/BPMemory.h"
+#include "VideoCommon/ElementsGroupManager.h"
 #include "VideoCommon/FramebufferManager.h"
+#include "VideoCommon/GPUDeviceLost.h"
+#include "VideoCommon/GPUWaitStats.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/FBInfo.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModActionData.h"
 #include "VideoCommon/GraphicsModSystem/Runtime/GraphicsModManager.h"
 #include "VideoCommon/OpcodeDecoding.h"
-#include "VideoCommon/ElementsGroupManager.h"
 #include "VideoCommon/PixelShaderManager.h"
 #include "VideoCommon/Present.h"
 #include "VideoCommon/Resources/CustomResourceManager.h"
@@ -59,6 +63,13 @@
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VideoCommon.h"
 #include "VideoCommon/VideoConfig.h"
+#include "VideoCommon/XFMemory.h"
+#ifdef ENABLE_VR
+#include "VideoCommon/VR/AgentCapture.h"
+#include "VideoCommon/VR/FrameInterpolation.h"
+#include "VideoCommon/VR/OpenXRManager.h"
+#include "VideoCommon/VR/VRFrameRegion.h"
+#endif
 
 static const u64 TEXHASH_INVALID = 0;
 // Sonic the Fighters (inside Sonic Gems Collection) loops a 64 frames animation
@@ -66,6 +77,25 @@ static const int TEXTURE_KILL_THRESHOLD = 64;
 static const int TEXTURE_POOL_KILL_THRESHOLD = 3;
 
 static int xfb_count = 0;
+
+namespace
+{
+bool RangesOverlap(u32 a, u32 a_size, u32 b, u32 b_size)
+{
+  return a < b + b_size && b < a + a_size;
+}
+
+u32 PendingEFBCopySize(const TCacheEntry& entry)
+{
+  return entry.pending_efb_copy_height * entry.memory_stride;
+}
+
+constexpr u32 MAX_EFB_COPY_EVENT_LOGS = 16;
+// Async EFB copies: a copy still on the GPU this many frame ends after its sync point is waited
+// for, and so is everything once this many copies are pending.
+constexpr u32 MAX_ASYNC_EFB_COPY_FRAMES = 2;
+constexpr size_t MAX_ASYNC_PENDING_EFB_COPIES = 64;
+}  // namespace
 
 std::unique_ptr<TextureCacheBase> g_texture_cache;
 
@@ -100,6 +130,130 @@ static bool IsMetroidPrime3Wii()
   const std::string& game_id = SConfig::GetInstance().GetGameID();
   return game_id.starts_with("RM3");
 }
+
+#ifdef ENABLE_VR
+// GazeRamCopies: some games find the object under their reticle by copying a small block of the
+// EFB to RAM and reading it back (the scan visors of Metroid Prime 2 GC, a block at the centre,
+// and Metroid Prime 3, a block under the pointer: colour and depth). In VR the EFB holds the left
+// eye's view, wider than the game's, off-centre and turned with the head, so the block showed
+// something else: objects were scanned only when the head pointed to their right. Read the block
+// where the eye's image shows that point of the game's screen: as if the head looked along the
+// game camera when the reticle is on a head-locked HUD (Prime 2), through the eye's real view when
+// it is drawn in the 3D scene (Prime 3).
+struct VRGazeCopyRect
+{
+  MathUtil::Rectangle<int> rect;
+  // The block is centred on the scene (a reticle at the screen's centre).
+  bool centred;
+};
+
+// The part of the EFB a copy of the 3D scene comes from: copied with the main scene's viewport
+// (render-to-texture and downscaling passes draw with their own viewports). A letterboxed scene
+// keeps the game's viewport in VR (Prime in Metroid Prime Trilogy: 640x448 in a 640x480 frame), so
+// the eye's image fills that viewport: blocks are placed within it.
+static std::optional<VR::VRFrameRegion> GetVRCopyScene()
+{
+  const VR::VRFrameRegion frame = VR::GetVRFrameRegion();
+  if (!frame.valid)
+    return std::nullopt;
+  const int x_off = bpmem.scissorOffset.x << 1;
+  const int y_off = bpmem.scissorOffset.y << 1;
+  const VR::VRViewportClass viewport_class =
+      VR::ClassifyVRViewport(xfmem.viewport, VR::GetVRScissor(), x_off, y_off);
+  if (viewport_class == VR::VRViewportClass::MainScene)
+    return frame;
+  if (viewport_class != VR::VRViewportClass::Letterboxed)
+    return std::nullopt;
+  return VR::VRFrameRegion{
+      .left = static_cast<int>(std::lround(xfmem.viewport.xOrig - std::fabs(xfmem.viewport.wd))) -
+              x_off,
+      .top = static_cast<int>(std::lround(xfmem.viewport.yOrig - std::fabs(xfmem.viewport.ht))) -
+             y_off,
+      .width = static_cast<int>(std::lround(2.0f * std::fabs(xfmem.viewport.wd))),
+      .height = static_cast<int>(std::lround(2.0f * std::fabs(xfmem.viewport.ht))),
+      .valid = true};
+}
+
+static std::optional<VRGazeCopyRect>
+GetVRGazeRamCopyRect(const FramebufferCopyResolvedData& resolved_data)
+{
+  const int mode = g_ActiveConfig.vr_gaze_ram_copies;
+  if (resolved_data.is_xfb || g_ActiveConfig.stereo_mode != StereoMode::OpenXR ||
+      g_ActiveConfig.vr_flat_screen || mode == Config::GFX_VR_GAZE_RAM_COPIES_OFF ||
+      !VR::g_openxr || !VR::g_openxr->IsSessionRunning())
+  {
+    return std::nullopt;
+  }
+  const std::optional<std::array<float, 6>>& projection = g_vertex_manager->GetVRSceneProjection();
+  if (!projection)
+    return std::nullopt;
+
+  // Only the reticle's block, copied from the main scene.
+  const std::optional<VR::VRFrameRegion> copy_scene = GetVRCopyScene();
+  const MathUtil::Rectangle<int>& rect = resolved_data.source_data.src_rect;
+  if (!copy_scene || !VR::IsVRReticleCopyRectangle(rect, *copy_scene))
+    return std::nullopt;
+  const VR::VRFrameRegion& scene = *copy_scene;
+
+  // The RAM copy reads the EFB's first layer: the left eye.
+  MathUtil::Rectangle<int> moved;
+  if (mode == Config::GFX_VR_GAZE_RAM_COPIES_VIEW)
+  {
+    std::array<std::array<float, 4>, 4> rows;
+    std::array<std::array<float, 4>, 2> z_rows;
+    VR::g_openxr->GetEyeProjectionRows(VR::g_openxr->GetEffectiveUnitsPerMeter(), rows, z_rows);
+    moved = VR::MapVRViewCopyRectangle(rect, scene, *projection,
+                                       {.x = rows[0], .y = rows[1], .z = z_rows[0]});
+  }
+  else
+  {
+    const XrFovf& fov = VR::g_openxr->GetRenderedEyeViews()[0].fov;
+    const VR::VREyeTangents eye{.left = std::tan(fov.angleLeft),
+                                .right = std::tan(fov.angleRight),
+                                .up = std::tan(fov.angleUp),
+                                .down = std::tan(fov.angleDown)};
+    moved = VR::MapVRGazeCopyRectangle(rect, scene, *projection, eye);
+  }
+  if (moved == rect)
+    return std::nullopt;
+  return VRGazeCopyRect{.rect = moved, .centred = VR::IsVRCentredCopyRectangle(rect, scene)};
+}
+
+// PerEyeScreenCopies: a small block of the 3D scene that the game may draw back in place,
+// distorted (the warp around Metroid Prime's charged shots: the square around the shot's point on
+// the game's screen). In VR each eye's image shows that point elsewhere, so each eye's block is
+// also taken where that eye sees it, head turn included: the left eye's and the right eye's
+// rectangles, of the copy's size.
+static std::optional<std::array<MathUtil::Rectangle<int>, 2>>
+GetVRPerEyeCopyRects(const FramebufferCopyResolvedData& resolved_data)
+{
+  const FramebufferCopyRawData& source = resolved_data.source_data;
+  if (!g_ActiveConfig.vr_per_eye_screen_copies || resolved_data.is_xfb ||
+      !resolved_data.copy_to_vram || source.is_depth_format ||
+      source.efbcopy_format != EFBCopyFormat::RGBA8 ||
+      g_ActiveConfig.stereo_mode != StereoMode::OpenXR || g_ActiveConfig.vr_flat_screen ||
+      !VR::g_openxr || !VR::g_openxr->IsSessionRunning())
+  {
+    return std::nullopt;
+  }
+  const std::optional<std::array<float, 6>>& projection = g_vertex_manager->GetVRSceneProjection();
+  const std::optional<VR::VRFrameRegion> scene = GetVRCopyScene();
+  if (!projection || !scene || !VR::IsVRPerEyeCopyRectangle(source.src_rect, *scene))
+    return std::nullopt;
+
+  std::array<std::array<float, 4>, 4> rows;
+  std::array<std::array<float, 4>, 2> z_rows;
+  VR::g_openxr->GetEyeProjectionRows(VR::g_openxr->GetEffectiveUnitsPerMeter(), rows, z_rows);
+  const std::array<MathUtil::Rectangle<int>, 2> rects{
+      VR::MapVRViewCopyRectangle(source.src_rect, *scene, *projection,
+                                 {.x = rows[0], .y = rows[1], .z = z_rows[0]}),
+      VR::MapVRViewCopyRectangle(source.src_rect, *scene, *projection,
+                                 {.x = rows[2], .y = rows[3], .z = z_rows[1]})};
+  if (rects[0] == source.src_rect && rects[1] == source.src_rect)
+    return std::nullopt;
+  return rects;
+}
+#endif
 
 static bool IsMetroidVulkanPaletteFixGame()
 {
@@ -202,12 +356,14 @@ bool TextureCacheBase::Initialize()
 void TextureCacheBase::Invalidate()
 {
   FlushEFBCopies();
+  m_delivered_efb_copies.clear();
   TMEM::InvalidateAll();
 
   for (auto& bind : m_bound_textures)
     bind.reset();
   m_textures_by_hash.clear();
   m_textures_by_address.clear();
+  m_vr_recent_xfb_copies = {};
 
   m_texture_pool.clear();
 }
@@ -343,55 +499,10 @@ bool TextureCacheBase::DidLinkedAssetsChange(const TCacheEntry& entry)
   return resource->GetLoadTime() > entry.last_load_time;
 }
 
-RcTcacheEntry TextureCacheBase::ApplyPaletteToEntry(RcTcacheEntry& entry, const u8* palette,
-                                                    TLUTFormat tlutfmt)
+std::pair<RcTcacheEntry, u32>
+TextureCacheBase::CreatePaletteEntryWithOffset(const RcTcacheEntry& entry, const u8* palette)
 {
   DEBUG_ASSERT(g_backend_info.bSupportsPaletteConversion);
-
-  const bool vulkan_fix_enabled =
-      g_backend_info.api_type == APIType::Vulkan &&
-      g_ActiveConfig.vr_metroid_thermal_visor_fix && IsMetroidVulkanPaletteFixGame();
-  const bool d3d_fix_enabled =
-      g_backend_info.api_type == APIType::D3D &&
-      g_ActiveConfig.vr_metroid_d3d_thermal_palette_fix && IsMetroidD3DPaletteFixGame();
-  const bool mp1_layered_palette_candidate =
-      IsMetroidPrime1ThermalStereoSourceCandidate(entry->native_width, entry->native_height,
-                                                  entry->GetNumLayers(), false,
-                                                  entry->is_xfb_copy);
-  const bool mp2_highlight_palette_candidate =
-      IsMetroidPrime2DarkHighlightTextureCandidate(entry->native_width, entry->native_height,
-                                                   entry->GetNumLayers(), false,
-                                                   entry->is_xfb_copy);
-  bool use_layered_pipeline =
-      (vulkan_fix_enabled || d3d_fix_enabled) &&
-      g_ActiveConfig.stereo_mode == StereoMode::OpenXR &&
-      (mp1_layered_palette_candidate ||
-       ((vulkan_fix_enabled || d3d_fix_enabled) && mp2_highlight_palette_candidate));
-
-  // VR debug: log palette conversions of stereo EFB sources so missed layered-candidate
-  // sizes (e.g. per-game visor palette copy dimensions) can be identified from a log run.
-  if (ShaderHunter::GetInstance().IsDebugLogging() && entry->GetNumLayers() >= 2) [[unlikely]]
-  {
-    INFO_LOG_FMT(VIDEO,
-                 "VR_PALETTE: {}x{} layers={} tlutfmt={} layered={} "
-                 "(mp1_cand={} mp2_hl_cand={} vk_fix={} d3d_fix={})",
-                 entry->native_width, entry->native_height, entry->GetNumLayers(),
-                 static_cast<int>(tlutfmt), use_layered_pipeline, mp1_layered_palette_candidate,
-                 mp2_highlight_palette_candidate, vulkan_fix_enabled, d3d_fix_enabled);
-  }
-
-  const AbstractPipeline* pipeline =
-      g_shader_cache->GetPaletteConversionPipeline(tlutfmt, use_layered_pipeline);
-  if (!pipeline && use_layered_pipeline)
-  {
-    use_layered_pipeline = false;
-    pipeline = g_shader_cache->GetPaletteConversionPipeline(tlutfmt);
-  }
-  if (!pipeline)
-  {
-    ERROR_LOG_FMT(VIDEO, "Failed to get conversion pipeline for format {}", tlutfmt);
-    return {};
-  }
 
   TextureConfig new_config = entry->texture->GetConfig();
   new_config.levels = 1;
@@ -399,7 +510,7 @@ RcTcacheEntry TextureCacheBase::ApplyPaletteToEntry(RcTcacheEntry& entry, const 
 
   RcTcacheEntry decoded_entry = AllocateCacheEntry(new_config);
   if (!decoded_entry)
-    return decoded_entry;
+    return {nullptr, 0};
 
   decoded_entry->SetGeneralParameters(entry->addr, entry->size_in_bytes, entry->format,
                                       entry->should_force_safe_hashing);
@@ -410,58 +521,99 @@ RcTcacheEntry TextureCacheBase::ApplyPaletteToEntry(RcTcacheEntry& entry, const 
   decoded_entry->SetNotCopy();
   decoded_entry->may_have_overlapping_textures = entry->may_have_overlapping_textures;
 
-  g_gfx->BeginUtilityDrawing();
-
   const u32 palette_size = entry->format == TextureFormat::I4 ? 32 : 512;
   u32 texel_buffer_offset;
-  if (g_vertex_manager->UploadTexelBuffer(palette, palette_size,
-                                          TexelBufferFormat::TEXEL_BUFFER_FORMAT_R16_UINT,
-                                          &texel_buffer_offset))
-  {
-    struct Uniforms
-    {
-      float multiplier;
-      u32 texel_buffer_offset;
-      u32 pad[2];
-    };
-    static_assert(std::is_standard_layout<Uniforms>::value);
-    Uniforms uniforms = {};
-    uniforms.multiplier = entry->format == TextureFormat::I4 ? 15.0f : 255.0f;
-    uniforms.texel_buffer_offset = texel_buffer_offset;
-    g_vertex_manager->UploadUtilityUniforms(&uniforms, sizeof(uniforms));
-
-    g_gfx->SetAndDiscardFramebuffer(decoded_entry->framebuffer.get());
-    g_gfx->SetViewportAndScissor(decoded_entry->texture->GetRect());
-    g_gfx->SetPipeline(pipeline);
-    g_gfx->SetTexture(1, entry->texture.get());
-    g_gfx->SetSamplerState(1, RenderState::GetPointSamplerState());
-    g_gfx->Draw(0, 3);
-    g_gfx->EndUtilityDrawing();
-    decoded_entry->texture->FinishedRendering();
-  }
-  else
+  if (!g_vertex_manager->UploadTexelBuffer(palette, palette_size,
+                                           TexelBufferFormat::TEXEL_BUFFER_FORMAT_R16_UINT,
+                                           &texel_buffer_offset))
   {
     ERROR_LOG_FMT(VIDEO, "Texel buffer upload of {} bytes failed", palette_size);
-    g_gfx->EndUtilityDrawing();
   }
 
   m_textures_by_address.emplace(decoded_entry->addr, decoded_entry);
 
-  return decoded_entry;
+  return {decoded_entry, texel_buffer_offset};
 }
 
-RcTcacheEntry TextureCacheBase::ReinterpretEntry(const RcTcacheEntry& existing_entry,
-                                                 TextureFormat new_format)
+bool TextureCacheBase::ShouldUseLayeredPaletteConversion(const TCacheEntry& source,
+                                                          TLUTFormat tlutfmt)
+{
+  // VR: palette conversion of a stereo (2-layer) EFB-copy source must keep both eyes for the
+  // Metroid Prime visor effects; the regular pipeline would collapse it to a mono texture.
+  const bool vulkan_fix_enabled =
+      g_backend_info.api_type == APIType::Vulkan &&
+      g_ActiveConfig.vr_metroid_thermal_visor_fix && IsMetroidVulkanPaletteFixGame();
+  const bool d3d_fix_enabled =
+      g_backend_info.api_type == APIType::D3D &&
+      g_ActiveConfig.vr_metroid_d3d_thermal_palette_fix && IsMetroidD3DPaletteFixGame();
+  const bool mp1_layered_palette_candidate =
+      IsMetroidPrime1ThermalStereoSourceCandidate(source.native_width, source.native_height,
+                                                  source.GetNumLayers(), false,
+                                                  source.is_xfb_copy);
+  const bool mp2_highlight_palette_candidate =
+      IsMetroidPrime2DarkHighlightTextureCandidate(source.native_width, source.native_height,
+                                                   source.GetNumLayers(), false,
+                                                   source.is_xfb_copy);
+  bool use_layered_pipeline =
+      (vulkan_fix_enabled || d3d_fix_enabled) &&
+      g_ActiveConfig.stereo_mode == StereoMode::OpenXR &&
+      (mp1_layered_palette_candidate ||
+       ((vulkan_fix_enabled || d3d_fix_enabled) && mp2_highlight_palette_candidate));
+
+  // VR debug: log palette conversions of stereo EFB sources so missed layered-candidate
+  // sizes (e.g. per-game visor palette copy dimensions) can be identified from a log run.
+  if (ShaderHunter::GetInstance().IsDebugLogging() && source.GetNumLayers() >= 2) [[unlikely]]
+  {
+    INFO_LOG_FMT(VIDEO,
+                 "VR_PALETTE: {}x{} layers={} tlutfmt={} layered={} "
+                 "(mp1_cand={} mp2_hl_cand={} vk_fix={} d3d_fix={})",
+                 source.native_width, source.native_height, source.GetNumLayers(),
+                 static_cast<int>(tlutfmt), use_layered_pipeline, mp1_layered_palette_candidate,
+                 mp2_highlight_palette_candidate, vulkan_fix_enabled, d3d_fix_enabled);
+  }
+  return use_layered_pipeline;
+}
+
+void TextureCacheBase::RenderPaletteEntry(u32 texel_buffer_offset, const RcTcacheEntry& entry,
+                                          AbstractTexture* texture, TLUTFormat tlutfmt,
+                                          bool use_layered_pipeline)
 {
   const AbstractPipeline* pipeline =
-      g_shader_cache->GetTextureReinterpretPipeline(existing_entry->format.texfmt, new_format);
+      g_shader_cache->GetPaletteConversionPipeline(tlutfmt, use_layered_pipeline);
+  if (!pipeline && use_layered_pipeline)
+    pipeline = g_shader_cache->GetPaletteConversionPipeline(tlutfmt);
   if (!pipeline)
   {
-    ERROR_LOG_FMT(VIDEO, "Failed to obtain texture reinterpreting pipeline from format {} to {}",
-                  existing_entry->format.texfmt, new_format);
-    return {};
+    ERROR_LOG_FMT(VIDEO, "Failed to get conversion pipeline for format {}", tlutfmt);
+    return;
   }
 
+  struct Uniforms
+  {
+    float multiplier;
+    u32 texel_buffer_offset;
+    u32 pad[2];
+  };
+  static_assert(std::is_standard_layout<Uniforms>::value);
+  Uniforms uniforms = {};
+  uniforms.multiplier = entry->format == TextureFormat::I4 ? 15.0f : 255.0f;
+  uniforms.texel_buffer_offset = texel_buffer_offset;
+  g_vertex_manager->UploadUtilityUniforms(&uniforms, sizeof(uniforms));
+
+  g_gfx->BeginUtilityDrawing();
+  g_gfx->SetAndDiscardFramebuffer(entry->framebuffer.get());
+  g_gfx->SetViewportAndScissor(entry->texture->GetRect());
+  g_gfx->SetPipeline(pipeline);
+  g_gfx->SetTexture(1, texture);
+  g_gfx->SetSamplerState(1, RenderState::GetPointSamplerState());
+  g_gfx->Draw(0, 3);
+  g_gfx->EndUtilityDrawing();
+  entry->texture->FinishedRendering();
+}
+
+RcTcacheEntry TextureCacheBase::CreateReinterpretEntry(const RcTcacheEntry& existing_entry,
+                                                       TextureFormat new_format)
+{
   TextureConfig new_config = existing_entry->texture->GetConfig();
   new_config.levels = 1;
   new_config.flags |= AbstractTextureFlag_RenderTarget;
@@ -481,19 +633,32 @@ RcTcacheEntry TextureCacheBase::ReinterpretEntry(const RcTcacheEntry& existing_e
   reinterpreted_entry->may_have_overlapping_textures =
       existing_entry->may_have_overlapping_textures;
 
-  g_gfx->BeginUtilityDrawing();
-  g_gfx->SetAndDiscardFramebuffer(reinterpreted_entry->framebuffer.get());
-  g_gfx->SetViewportAndScissor(reinterpreted_entry->texture->GetRect());
-  g_gfx->SetPipeline(pipeline);
-  g_gfx->SetTexture(0, existing_entry->texture.get());
-  g_gfx->SetSamplerState(1, RenderState::GetPointSamplerState());
-  g_gfx->Draw(0, 3);
-  g_gfx->EndUtilityDrawing();
-  reinterpreted_entry->texture->FinishedRendering();
-
   m_textures_by_address.emplace(reinterpreted_entry->addr, reinterpreted_entry);
 
   return reinterpreted_entry;
+}
+
+void TextureCacheBase::RenderReinterpretEntry(const RcTcacheEntry& entry, AbstractTexture* texture,
+                                              TextureFormat old_format, TextureFormat new_format)
+{
+  const AbstractPipeline* pipeline =
+      g_shader_cache->GetTextureReinterpretPipeline(old_format, new_format);
+  if (!pipeline)
+  {
+    ERROR_LOG_FMT(VIDEO, "Failed to obtain texture reinterpreting pipeline from format {} to {}",
+                  old_format, new_format);
+    return;
+  }
+
+  g_gfx->BeginUtilityDrawing();
+  g_gfx->SetAndDiscardFramebuffer(entry->framebuffer.get());
+  g_gfx->SetViewportAndScissor(entry->texture->GetRect());
+  g_gfx->SetPipeline(pipeline);
+  g_gfx->SetTexture(0, texture);
+  g_gfx->SetSamplerState(1, RenderState::GetPointSamplerState());
+  g_gfx->Draw(0, 3);
+  g_gfx->EndUtilityDrawing();
+  entry->texture->FinishedRendering();
 }
 
 void TextureCacheBase::ScaleTextureCacheEntryTo(RcTcacheEntry& entry, u32 new_width, u32 new_height)
@@ -660,6 +825,10 @@ void TextureCacheBase::DoState(PointerWrap& p)
 {
   // Flush all pending XFB copies before either loading or saving.
   FlushEFBCopies();
+  // A loaded state replaces guest RAM: delivered copies no longer describe it, nor recent XFB
+  // copies the frames it presents.
+  m_delivered_efb_copies.clear();
+  m_vr_recent_xfb_copies = {};
 
   p.Do(m_last_entry_id);
 
@@ -767,7 +936,7 @@ void TextureCacheBase::DoSaveState(PointerWrap& p)
     }
   }
 
-  auto doList = [&p](auto list) {
+  auto doList = [&p](const auto& list) {
     u32 list_size = static_cast<u32>(list.size());
     p.Do(list_size);
     for (const auto& it : list)
@@ -883,10 +1052,30 @@ void TextureCacheBase::DoLoadState(PointerWrap& p)
 
 void TextureCacheBase::OnFrameEnd()
 {
-  // Flush any outstanding EFB copies to RAM, in case the game is running at an uncapped frame
-  // rate and not waiting for vblank. Otherwise, we'd end up with a huge list of pending
-  // copies.
-  FlushEFBCopies();
+  ++m_efb_copy_frame;
+  if (UseAsyncEFBCopies())
+  {
+    WriteCompletedEFBCopies();
+    // Bound how late a copy reaches guest RAM: wait for one still on the GPU a whole frame after
+    // its sync point (and for everything once the list grows, as below).
+    const bool overdue = std::ranges::any_of(m_pending_efb_copies, [this](const RcTcacheEntry& e) {
+      return e->pending_efb_copy_past_sync &&
+             m_efb_copy_frame - e->pending_efb_copy_sync_frame >= MAX_ASYNC_EFB_COPY_FRAMES;
+    });
+    if (overdue || m_pending_efb_copies.size() > MAX_ASYNC_PENDING_EFB_COPIES)
+    {
+      m_efb_copy_stats.forced_flushes++;
+      FlushEFBCopies();
+    }
+  }
+  else
+  {
+    // Flush any outstanding EFB copies to RAM, in case the game is running at an uncapped frame
+    // rate and not waiting for vblank. Otherwise, we'd end up with a huge list of pending
+    // copies.
+    FlushEFBCopies();
+  }
+  UpdateEFBCopyStats();
 
   Cleanup(g_presenter->FrameCount());
 }
@@ -913,6 +1102,177 @@ void TCacheEntry::DoState(PointerWrap& p)
   p.Do(native_height);
   p.Do(native_levels);
   p.Do(frameCount);
+}
+
+PartialTextureUpdateContext TextureCacheBase::BuildPartialUpdateContext(
+    const RcTcacheEntry& target, const RcTcacheEntry& source, const u8* palette, TLUTFormat tlutfmt,
+    bool is_palette_texture, u32 block_width, u32 block_height, u32 block_size, u32 numBlocksX)
+{
+  RcTcacheEntry source_entry = source;
+
+  PartialTextureUpdateContext context;
+  context.target_entry = target;
+  context.source_entry = source_entry;
+
+  u32 src_x, src_y, dst_x, dst_y;
+
+  // Note for understanding the math:
+  // Normal textures can't be strided, so the 2 missing cases with src_x > 0 don't exist
+  if (source_entry->addr >= target->addr)
+  {
+    u32 block_offset = (source_entry->addr - target->addr) / block_size;
+    u32 block_x = block_offset % numBlocksX;
+    u32 block_y = block_offset / numBlocksX;
+    src_x = 0;
+    src_y = 0;
+    dst_x = block_x * block_width;
+    dst_y = block_y * block_height;
+  }
+  else
+  {
+    u32 block_offset = (target->addr - source_entry->addr) / block_size;
+    u32 block_x = (~block_offset + 1) % numBlocksX;
+    u32 block_y = (block_offset + block_x) / numBlocksX;
+    src_x = 0;
+    src_y = block_y * block_height;
+    dst_x = block_x * block_width;
+    dst_y = 0;
+  }
+
+  u32 copy_width = std::min(source->native_width - src_x, target->native_width - dst_x);
+  u32 copy_height = std::min(source->native_height - src_y, target->native_height - dst_y);
+
+  // If one of the textures is scaled, scale both with the current efb scaling factor
+  const bool needs_scale =
+      target->native_width != target->GetWidth() || target->native_height != target->GetHeight() ||
+      source->native_width != source->GetWidth() || source->native_height != source->GetHeight();
+
+  u32 src_width, src_height, dst_width, dst_height;
+  if (needs_scale)
+  {
+    src_x = g_framebuffer_manager->EFBToScaledX(src_x);
+    src_y = g_framebuffer_manager->EFBToScaledY(src_y);
+    dst_x = g_framebuffer_manager->EFBToScaledX(dst_x);
+    dst_y = g_framebuffer_manager->EFBToScaledY(dst_y);
+    copy_width = g_framebuffer_manager->EFBToScaledX(copy_width);
+    copy_height = g_framebuffer_manager->EFBToScaledY(copy_height);
+
+    src_width = g_framebuffer_manager->EFBToScaledX(source->native_width);
+    src_height = g_framebuffer_manager->EFBToScaledY(source->native_height);
+    dst_width = g_framebuffer_manager->EFBToScaledX(target->native_width);
+    dst_height = g_framebuffer_manager->EFBToScaledY(target->native_height);
+  }
+  else
+  {
+    src_width = source->GetWidth();
+    src_height = source->GetHeight();
+    dst_width = target->GetWidth();
+    dst_height = target->GetHeight();
+  }
+
+  context.src_rect = {static_cast<int>(src_x), static_cast<int>(src_y),
+                      static_cast<int>(src_x + copy_width), static_cast<int>(src_y + copy_height)};
+  context.dst_rect = {static_cast<int>(dst_x), static_cast<int>(dst_y),
+                      static_cast<int>(dst_x + copy_width), static_cast<int>(dst_y + copy_height)};
+
+  // If the source rectangle is outside of what we actually have in VRAM, skip the copy.
+  // The backend doesn't do any clamping, so if we don't, we'd pass out-of-range coordinates
+  // to the graphics driver, which can cause GPU resets.
+  if (static_cast<u32>(context.src_rect.right) > src_width ||
+      static_cast<u32>(context.src_rect.bottom) > src_height ||
+      static_cast<u32>(context.dst_rect.right) > dst_width ||
+      static_cast<u32>(context.dst_rect.bottom) > dst_height)
+  {
+    return {};
+  }
+
+  // If the texture formats are not compatible or convertible, skip it.
+  if (!IsCompatibleTextureFormat(target->format.texfmt, source_entry->format.texfmt))
+  {
+    if (CanReinterpretTextureOnGPU(target->format.texfmt, source_entry->format.texfmt))
+    {
+      context.needs_reinterpret = true;
+      context.reinterpret_entry =
+          CreateReinterpretEntry(context.source_entry, target->format.texfmt);
+      if (!context.reinterpret_entry)
+        return {};
+
+      source_entry = context.reinterpret_entry;
+    }
+    else
+    {
+      return {};
+    }
+  }
+
+  if (is_palette_texture)
+  {
+    context.needs_palette = true;
+    context.tlutfmt = tlutfmt;
+    std::tie(context.palette_entry, context.texel_offset) =
+        CreatePaletteEntryWithOffset(source_entry, palette);
+    if (!context.palette_entry)
+      return {};
+
+    // Link the efb copy with the partially updated texture, so we won't apply this partial
+    // update again
+    source_entry->CreateReference(target.get());
+    // Mark the texture update as used, as if it was loaded directly
+    source_entry->frameCount = FRAMECOUNT_INVALID;
+
+    source_entry = context.palette_entry;
+  }
+
+  if (needs_scale)
+  {
+    context.needs_scale = true;
+
+    // An EFB copy made at the current scale is already what the rescale below would produce, a
+    // full-resolution duplicate of it: copy from it directly.
+    const bool source_at_scale = source_entry->GetWidth() == src_width &&
+                                 source_entry->GetHeight() == src_height &&
+                                 source_entry->texture->GetFormat() == AbstractTextureFormat::RGBA8;
+    if (!source_at_scale)
+    {
+      const TextureConfig config(src_width, src_height, 1, source_entry->GetNumLayers(), 1,
+                                 AbstractTextureFormat::RGBA8, AbstractTextureFlag_RenderTarget,
+                                 AbstractTextureType::Texture_2DArray);
+      context.source_scale_entry = AllocateCacheEntry(config);
+      if (!context.source_scale_entry)
+        return {};
+    }
+
+    if (target->GetWidth() != dst_width || target->GetHeight() != dst_height)
+    {
+      const TextureConfig scaled_config(
+          dst_width, dst_height, 1, target->GetNumLayers(), 1, AbstractTextureFormat::RGBA8,
+          AbstractTextureFlag_RenderTarget, AbstractTextureType::Texture_2DArray);
+      auto scaled = AllocateCacheEntry(scaled_config);
+      if (!scaled)
+        return {};
+
+      // Store the unscaled contents in the allocated entry
+      // and the scaled contents in the target
+      scaled->texture.swap(target->texture);
+      scaled->framebuffer.swap(target->framebuffer);
+
+      // Keep the unscaled contents for the scale operation
+      context.target_prescaled_entry = scaled;
+    }
+  }
+
+  // If one copy is stereo, and the other isn't... not much we can do here :/
+  context.layers_to_copy = std::min(source->GetNumLayers(), target->GetNumLayers());
+
+  if (!is_palette_texture)
+  {
+    // Link the two textures together, so we won't apply this partial update again
+    source_entry->CreateReference(target.get());
+    // Mark the texture update as used, as if it was loaded directly
+    source_entry->frameCount = FRAMECOUNT_INVALID;
+  }
+
+  return context;
 }
 
 RcTcacheEntry TextureCacheBase::DoPartialTextureUpdates(RcTcacheEntry& entry_to_update,
@@ -947,6 +1307,9 @@ RcTcacheEntry TextureCacheBase::DoPartialTextureUpdates(RcTcacheEntry& entry_to_
   u32 numBlocksX = (entry_to_update->native_width + block_width - 1) / block_width;
 
   auto iter = FindOverlappingTextures(entry_to_update->addr, entry_to_update->size_in_bytes);
+
+  // Save off overlapping entries first so that we can cleanly invalidate textures
+  // without causing iterator invalidation
   while (iter.first != iter.second)
   {
     auto& entry = iter.first->second;
@@ -955,146 +1318,101 @@ RcTcacheEntry TextureCacheBase::DoPartialTextureUpdates(RcTcacheEntry& entry_to_
         entry->OverlapsMemoryRange(entry_to_update->addr, entry_to_update->size_in_bytes) &&
         entry->memory_stride == numBlocksX * block_size)
     {
-      if (entry->hash == entry->CalculateHash())
-      {
-        // If the texture formats are not compatible or convertible, skip it.
-        if (!IsCompatibleTextureFormat(entry_to_update->format.texfmt, entry->format.texfmt))
-        {
-          if (!CanReinterpretTextureOnGPU(entry_to_update->format.texfmt, entry->format.texfmt))
-          {
-            ++iter.first;
-            continue;
-          }
-
-          auto reinterpreted_entry = ReinterpretEntry(entry, entry_to_update->format.texfmt);
-          if (reinterpreted_entry)
-            entry = reinterpreted_entry;
-        }
-
-        if (isPaletteTexture)
-        {
-          auto decoded_entry = ApplyPaletteToEntry(entry, palette, tlutfmt);
-          if (decoded_entry)
-          {
-            // Link the efb copy with the partially updated texture, so we won't apply this partial
-            // update again
-            entry->CreateReference(entry_to_update.get());
-            // Mark the texture update as used, as if it was loaded directly
-            entry->frameCount = FRAMECOUNT_INVALID;
-            entry = decoded_entry;
-          }
-          else
-          {
-            ++iter.first;
-            continue;
-          }
-        }
-
-        u32 src_x, src_y, dst_x, dst_y;
-
-        // Note for understanding the math:
-        // Normal textures can't be strided, so the 2 missing cases with src_x > 0 don't exist
-        if (entry->addr >= entry_to_update->addr)
-        {
-          u32 block_offset = (entry->addr - entry_to_update->addr) / block_size;
-          u32 block_x = block_offset % numBlocksX;
-          u32 block_y = block_offset / numBlocksX;
-          src_x = 0;
-          src_y = 0;
-          dst_x = block_x * block_width;
-          dst_y = block_y * block_height;
-        }
-        else
-        {
-          u32 block_offset = (entry_to_update->addr - entry->addr) / block_size;
-          u32 block_x = (~block_offset + 1) % numBlocksX;
-          u32 block_y = (block_offset + block_x) / numBlocksX;
-          src_x = 0;
-          src_y = block_y * block_height;
-          dst_x = block_x * block_width;
-          dst_y = 0;
-        }
-
-        u32 copy_width =
-            std::min(entry->native_width - src_x, entry_to_update->native_width - dst_x);
-        u32 copy_height =
-            std::min(entry->native_height - src_y, entry_to_update->native_height - dst_y);
-
-        // If one of the textures is scaled, scale both with the current efb scaling factor
-        if (entry_to_update->native_width != entry_to_update->GetWidth() ||
-            entry_to_update->native_height != entry_to_update->GetHeight() ||
-            entry->native_width != entry->GetWidth() || entry->native_height != entry->GetHeight())
-        {
-          ScaleTextureCacheEntryTo(
-              entry_to_update, g_framebuffer_manager->EFBToScaledX(entry_to_update->native_width),
-              g_framebuffer_manager->EFBToScaledY(entry_to_update->native_height));
-          ScaleTextureCacheEntryTo(entry, g_framebuffer_manager->EFBToScaledX(entry->native_width),
-                                   g_framebuffer_manager->EFBToScaledY(entry->native_height));
-
-          src_x = g_framebuffer_manager->EFBToScaledX(src_x);
-          src_y = g_framebuffer_manager->EFBToScaledY(src_y);
-          dst_x = g_framebuffer_manager->EFBToScaledX(dst_x);
-          dst_y = g_framebuffer_manager->EFBToScaledY(dst_y);
-          copy_width = g_framebuffer_manager->EFBToScaledX(copy_width);
-          copy_height = g_framebuffer_manager->EFBToScaledY(copy_height);
-        }
-
-        // If the source rectangle is outside of what we actually have in VRAM, skip the copy.
-        // The backend doesn't do any clamping, so if we don't, we'd pass out-of-range coordinates
-        // to the graphics driver, which can cause GPU resets.
-        if (static_cast<u32>(src_x + copy_width) > entry->GetWidth() ||
-            static_cast<u32>(src_y + copy_height) > entry->GetHeight() ||
-            static_cast<u32>(dst_x + copy_width) > entry_to_update->GetWidth() ||
-            static_cast<u32>(dst_y + copy_height) > entry_to_update->GetHeight())
-        {
-          ++iter.first;
-          continue;
-        }
-
-        MathUtil::Rectangle<int> srcrect, dstrect;
-        srcrect.left = src_x;
-        srcrect.top = src_y;
-        srcrect.right = (src_x + copy_width);
-        srcrect.bottom = (src_y + copy_height);
-        dstrect.left = dst_x;
-        dstrect.top = dst_y;
-        dstrect.right = (dst_x + copy_width);
-        dstrect.bottom = (dst_y + copy_height);
-
-        // If one copy is stereo, and the other isn't... not much we can do here :/
-        const u32 layers_to_copy = std::min(entry->GetNumLayers(), entry_to_update->GetNumLayers());
-        for (u32 layer = 0; layer < layers_to_copy; layer++)
-        {
-          entry_to_update->texture->CopyRectangleFromTexture(entry->texture.get(), srcrect, layer,
-                                                             0, dstrect, layer, 0);
-        }
-
-        if (isPaletteTexture)
-        {
-          // Remove the temporary converted texture, it won't be used anywhere else
-          // TODO: It would be nice to convert and copy in one step, but this code path isn't common
-          iter.first = InvalidateTexture(iter.first);
-          continue;
-        }
-        else
-        {
-          // Link the two textures together, so we won't apply this partial update again
-          entry->CreateReference(entry_to_update.get());
-          // Mark the texture update as used, as if it was loaded directly
-          entry->frameCount = FRAMECOUNT_INVALID;
-        }
-      }
-      else
-      {
-        // If the hash does not match, this EFB copy will not be used for anything, so remove it
-        iter.first = InvalidateTexture(iter.first);
-        continue;
-      }
+      m_partial_texture_update_entries.push_back(entry);
     }
     ++iter.first;
   }
 
+  // Execute our partial texture updates
+  for (const auto& entry : m_partial_texture_update_entries)
+  {
+    auto context =
+        BuildPartialUpdateContext(entry_to_update, entry, palette, tlutfmt, isPaletteTexture,
+                                  block_width, block_height, block_size, numBlocksX);
+    if (context.target_entry)
+    {
+      ExecutePartialTextureUpdate(context);
+    }
+  }
+
+  // The partial texture updates are no longer needed
+  m_partial_texture_update_entries.clear();
+
   return entry_to_update;
+}
+
+void TextureCacheBase::ExecutePartialTextureUpdate(const PartialTextureUpdateContext& context)
+{
+  auto target = context.target_entry;
+  auto source = context.source_entry;
+
+  // Remove the temporary converted textures, they won't be used anywhere else
+  // TODO: It would be nice to convert and copy in one step, but this code path isn't common
+  Common::ScopeGuard cleanup{[this, &context] {
+    if (context.needs_reinterpret && context.reinterpret_entry)
+      InvalidateTexture(GetTexCacheIter(context.reinterpret_entry.get()));
+    if (context.needs_palette && context.palette_entry)
+      InvalidateTexture(GetTexCacheIter(context.palette_entry.get()));
+    if (context.needs_scale && context.source_scale_entry)
+      InvalidateTexture(GetTexCacheIter(context.source_scale_entry.get()));
+  }};
+
+  if (!source || source->invalidated)
+    return;
+
+  if (source->hash != source->CalculateHash())
+  {
+    InvalidateTexture(GetTexCacheIter(source.get()));
+    return;
+  }
+
+  if (context.needs_reinterpret)
+  {
+    if (!context.reinterpret_entry)
+      return;
+    RenderReinterpretEntry(context.reinterpret_entry, context.source_entry->texture.get(),
+                           context.source_entry->format.texfmt,
+                           context.target_entry->format.texfmt);
+    source = context.reinterpret_entry;
+  }
+
+  if (context.needs_palette)
+  {
+    if (!context.palette_entry)
+      return;
+    RenderPaletteEntry(context.texel_offset, context.palette_entry, source->texture.get(),
+                       context.tlutfmt,
+                       ShouldUseLayeredPaletteConversion(*source, context.tlutfmt));
+    source = context.palette_entry;
+  }
+
+  if (context.needs_scale)
+  {
+    if (context.target_prescaled_entry)
+    {
+      g_gfx->ScaleTexture(target->framebuffer.get(), target->texture->GetConfig().GetRect(),
+                          context.target_prescaled_entry->texture.get(),
+                          context.target_prescaled_entry->texture->GetConfig().GetRect());
+      target->texture->FinishedRendering();
+    }
+
+    if (context.source_scale_entry)
+    {
+      g_gfx->ScaleTexture(context.source_scale_entry->framebuffer.get(),
+                          context.source_scale_entry->texture->GetConfig().GetRect(),
+                          source->texture.get(), source->texture->GetConfig().GetRect());
+      context.source_scale_entry->texture->FinishedRendering();
+      source = context.source_scale_entry;
+    }
+  }
+
+  for (u32 layer = 0; layer < context.layers_to_copy; layer++)
+  {
+    target->texture->CopyRectangleFromTexture(source->texture.get(), context.src_rect, layer, 0,
+                                              context.dst_rect, layer, 0);
+  }
+
+  target->texture->FinishedRendering();
 }
 
 // Helper for checking if a BPMemory TexMode0 register is set to Point
@@ -1174,27 +1492,28 @@ SamplerState TextureCacheBase::GetSamplerState(u32 index, float custom_tex_scale
   return state;
 }
 
+void TCacheEntry::SetTextureInfoName(std::string name)
+{
+  const auto xxh = TextureInfo::ParseTextureHash(name);
+  m_texture_name_hash = xxh.value_or(0);
+  m_texture_info_name = std::move(name);
+}
+
 u64 TextureCacheBase::GetBoundTextureHash(u32 stage) const
 {
   if (stage >= m_bound_textures.size() || !m_bound_textures[stage])
     return 0;
 
-  // Return the XXH64 hash from the texture dump name if available (matches dump filenames).
-  // Fall back to internal hash if name is empty or unparseable.
-  const auto& name = m_bound_textures[stage]->texture_info_name;
-  if (!name.empty())
-  {
-    if (const auto xxh = TextureInfo::ParseTextureHash(name); xxh && *xxh != 0)
-      return *xxh;
-  }
-  return m_bound_textures[stage]->hash;
+  // The XXH64 from the texture dump name if available (matches dump filenames), else the
+  // internal hash. The name hash is parsed once when the name is assigned.
+  return m_bound_textures[stage]->GetOverrideHash();
 }
 
 std::string TextureCacheBase::GetBoundTextureName(u32 stage) const
 {
   if (stage >= m_bound_textures.size() || !m_bound_textures[stage])
     return {};
-  return m_bound_textures[stage]->texture_info_name;
+  return m_bound_textures[stage]->GetTextureInfoName();
 }
 
 bool TextureCacheBase::IsBoundEfbCopy(u32 stage, u32* native_width, u32* native_height) const
@@ -1209,6 +1528,105 @@ bool TextureCacheBase::IsBoundEfbCopy(u32 stage, u32* native_width, u32* native_
   *native_width = entry->native_width;
   *native_height = entry->native_height;
   return true;
+}
+
+std::optional<MathUtil::Rectangle<int>>
+TextureCacheBase::GetBoundEfbCopyOfThisFrame(u32 stage) const
+{
+  if (stage >= m_bound_textures.size() || !m_bound_textures[stage])
+    return std::nullopt;
+
+  const RcTcacheEntry& entry = m_bound_textures[stage];
+  if (!entry->is_efb_copy || entry->is_xfb_copy || entry->vr_mono_layers ||
+      entry->GetNumLayers() < 2 || entry->vr_copy_xfb_count != m_xfb_copy_count)
+  {
+    return std::nullopt;
+  }
+  return entry->vr_copy_src_rect;
+}
+
+bool TextureCacheBase::IsBoundCopyOf3DRenderTarget(u32 stage) const
+{
+  if (stage >= m_bound_textures.size() || !m_bound_textures[stage])
+    return false;
+
+  const RcTcacheEntry& entry = m_bound_textures[stage];
+  return entry->is_efb_copy && !entry->is_xfb_copy && entry->vr_copy_of_3d_render_target;
+}
+
+bool TextureCacheBase::IsBoundEyeViewCopy(u32 stage) const
+{
+  if (stage >= m_bound_textures.size() || !m_bound_textures[stage])
+    return false;
+
+  const RcTcacheEntry& entry = m_bound_textures[stage];
+  return entry->IsCopy() && entry->GetNumLayers() >= 2 && !entry->vr_mono_layers &&
+         !entry->vr_copy_of_3d_render_target && !entry->vr_copy_of_2d_picture;
+}
+
+bool TextureCacheBase::IsBoundCopyOf2DPicture(u32 stage) const
+{
+  if (stage >= m_bound_textures.size() || !m_bound_textures[stage])
+    return false;
+
+  const RcTcacheEntry& entry = m_bound_textures[stage];
+  return entry->is_efb_copy && !entry->is_xfb_copy && entry->vr_copy_of_2d_picture;
+}
+
+std::optional<std::array<std::array<int, 2>, 2>> TextureCacheBase::ApplyVRPerEyeCopy(u32 stage)
+{
+  if (stage >= m_bound_textures.size() || !m_bound_textures[stage])
+    return std::nullopt;
+  const RcTcacheEntry& entry = m_bound_textures[stage];
+  if (!entry->vr_eye_offsets || !entry->vr_per_eye_texture)
+    return std::nullopt;
+  g_gfx->SetTexture(stage, entry->vr_per_eye_texture.get());
+  return entry->vr_eye_offsets;
+}
+
+void TextureCacheBase::CopyVRPerEyeBlock(RcTcacheEntry& entry,
+                                         const FramebufferCopyResolvedData& resolved_data,
+                                         const std::array<MathUtil::Rectangle<int>, 2>& rects)
+{
+  const TextureConfig config = entry->texture->GetConfig();
+  if (!entry->vr_per_eye_texture || entry->vr_per_eye_texture->GetConfig() != config)
+  {
+    std::optional<TexPoolEntry> allocated = AllocateTexture(config);
+    if (!allocated)
+      return;
+    entry->vr_per_eye_texture = std::move(allocated->texture);
+    entry->vr_per_eye_framebuffer = std::move(allocated->framebuffer);
+  }
+
+  // CopyEFBToCacheEntry writes the entry's texture: the per-eye one stands in for it.
+  entry->texture.swap(entry->vr_per_eye_texture);
+  entry->framebuffer.swap(entry->vr_per_eye_framebuffer);
+  const FramebufferCopyRawData& source = resolved_data.source_data;
+  CopyEFBToCacheEntry(entry, false, rects[0], source.half_scale, resolved_data.linear_filter,
+                      source.efbcopy_format, source.is_intensity_format, source.gamma,
+                      source.clamp_top, source.clamp_bottom,
+                      GetVRAMCopyFilterCoefficients(source.filter_coefficients), false, rects[1]);
+  entry->texture.swap(entry->vr_per_eye_texture);
+  entry->framebuffer.swap(entry->vr_per_eye_framebuffer);
+
+  const MathUtil::Rectangle<int>& rect = source.src_rect;
+  entry->vr_eye_offsets =
+      std::array<std::array<int, 2>, 2>{{{rects[0].left - rect.left, rects[0].top - rect.top},
+                                         {rects[1].left - rect.left, rects[1].top - rect.top}}};
+}
+
+std::optional<TextureCacheBase::BoundTextureSource>
+TextureCacheBase::GetBoundTextureSource(u32 stage) const
+{
+  if (stage >= m_bound_textures.size() || !m_bound_textures[stage])
+    return std::nullopt;
+
+  const RcTcacheEntry& entry = m_bound_textures[stage];
+  return BoundTextureSource{.address = entry->addr,
+                            .width = entry->native_width,
+                            .height = entry->native_height,
+                            .format = entry->format.texfmt,
+                            .efb_copy = entry->is_efb_copy};
 }
 
 bool TextureCacheBase::ApplyVRPreserveStereoEFBFix(u32 stage)
@@ -1306,6 +1724,56 @@ bool TextureCacheBase::ApplyVRPreserveStereoEFBFix(u32 stage)
 
   destination->texture->FinishedRendering();
   g_gfx->SetTexture(stage, destination->texture.get());
+  return true;
+}
+
+bool TextureCacheBase::ApplyVRMonoEFBCopy(u32 stage)
+{
+  if (g_ActiveConfig.stereo_mode != StereoMode::OpenXR || stage >= m_bound_textures.size() ||
+      !m_bound_textures[stage])
+  {
+    return false;
+  }
+
+  RcTcacheEntry& entry = m_bound_textures[stage];
+  // A shared cache entry may be bound at more than one stage: once an earlier stage made it
+  // mono, this stage must not keep the old texture bound.
+  if (entry->vr_mono_layers)
+  {
+    g_gfx->SetTexture(stage, entry->texture.get());
+    return false;
+  }
+  if (!entry->is_efb_copy || entry->is_xfb_copy || entry->GetNumLayers() < 2 || entry->IsLocked())
+    return false;
+
+  // A texture cannot be both the source and the destination of a copy on every backend: build
+  // the mono picture in another texture of the same kind and swap it in.
+  const TextureConfig config = entry->texture->GetConfig();
+  std::optional<TexPoolEntry> mono = AllocateTexture(config);
+  if (!mono)
+  {
+    WARN_LOG_FMT(VIDEO, "VR_MONO_EFB_COPY: stage={} failed to allocate a {}x{} texture", stage,
+                 config.width, config.height);
+    return false;
+  }
+  for (u32 layer = 0; layer < config.layers; ++layer)
+  {
+    for (u32 level = 0; level < config.levels; ++level)
+    {
+      const MathUtil::Rectangle<int> rect = config.GetMipRect(level);
+      mono->texture->CopyRectangleFromTexture(entry->texture.get(), rect, 0, level, rect, layer,
+                                              level);
+    }
+  }
+  mono->texture->FinishedRendering();
+
+  entry->texture.swap(mono->texture);
+  entry->framebuffer.swap(mono->framebuffer);
+  // mono now holds the stereo allocation, which the pool can reuse.
+  m_texture_pool.emplace(config,
+                         TexPoolEntry(std::move(mono->texture), std::move(mono->framebuffer)));
+  entry->vr_mono_layers = true;
+  g_gfx->SetTexture(stage, entry->texture.get());
   return true;
 }
 
@@ -1498,7 +1966,7 @@ private:
   std::vector<Level> levels;
 };
 
-TCacheEntry* TextureCacheBase::Load(u32 stage)
+RcTcacheEntry TextureCacheBase::Load(u32 stage)
 {
   if (auto entry = LoadImpl(stage, false))
   {
@@ -1507,19 +1975,19 @@ TCacheEntry* TextureCacheBase::Load(u32 stage)
       return entry;
     }
 
-    InvalidateTexture(GetTexCacheIter(entry));
+    InvalidateTexture(GetTexCacheIter(entry.get()));
     return LoadImpl(stage, true);
   }
 
   return nullptr;
 }
 
-TCacheEntry* TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
+RcTcacheEntry TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
 {
   // if this stage was not invalidated by changes to texture registers, keep the current texture
   if (!force_reload && TMEM::IsValid(stage) && m_bound_textures[stage])
   {
-    TCacheEntry* entry = m_bound_textures[stage].get();
+    const auto& entry = m_bound_textures[stage];
     // If the TMEM configuration is such that this texture is more or less guaranteed to still
     // be in TMEM, then we know we can reuse the old entry without even hashing the memory
     //
@@ -1549,15 +2017,15 @@ TCacheEntry* TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
     return nullptr;
 
   entry->frameCount = FRAMECOUNT_INVALID;
-  if (entry->texture_info_name.empty())
+  if (entry->GetTextureInfoName().empty())
   {
-    entry->texture_info_name = texture_info.CalculateTextureName().GetFullName();
+    entry->SetTextureInfoName(texture_info.CalculateTextureName().GetFullName());
 
     if (g_ActiveConfig.bGraphicMods)
     {
-      GraphicsModActionData::TextureLoad texture_load{entry->texture_info_name};
+      GraphicsModActionData::TextureLoad texture_load{entry->GetTextureInfoName()};
       for (const auto& action :
-           g_graphics_mod_manager->GetTextureLoadActions(entry->texture_info_name))
+           g_graphics_mod_manager->GetTextureLoadActions(entry->GetTextureInfoName()))
       {
         action->OnTextureLoad(&texture_load);
       }
@@ -1570,7 +2038,7 @@ TCacheEntry* TextureCacheBase::LoadImpl(u32 stage, bool force_reload)
   TMEM::Bind(texture_info.GetStage(), entry->NumBlocksX(), entry->NumBlocksY(),
              entry->GetNumLevels() > 1, entry->format == TextureFormat::RGBA8);
 
-  return entry.get();
+  return entry;
 }
 
 RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSampleSize,
@@ -1767,12 +2235,23 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
   if (unreinterpreted_copy != m_textures_by_address.end())
   {
     auto decoded_entry =
-        ReinterpretEntry(unreinterpreted_copy->second, texture_info.GetTextureFormat());
+        CreateReinterpretEntry(unreinterpreted_copy->second, texture_info.GetTextureFormat());
+    RenderReinterpretEntry(decoded_entry, unreinterpreted_copy->second->texture.get(),
+                           unreinterpreted_copy->second->format.texfmt,
+                           decoded_entry->format.texfmt);
 
     // It's possible to combine reinterpreted textures + palettes.
     if (unreinterpreted_copy == unconverted_copy && decoded_entry)
-      decoded_entry = ApplyPaletteToEntry(decoded_entry, texture_info.GetTlutAddress(),
-                                          texture_info.GetTlutFormat());
+    {
+      auto existing_entry = decoded_entry;
+      u32 texel_buffer_offset = 0;
+      std::tie(decoded_entry, texel_buffer_offset) =
+          CreatePaletteEntryWithOffset(decoded_entry, texture_info.GetTlutAddress());
+      RenderPaletteEntry(texel_buffer_offset, decoded_entry, existing_entry->texture.get(),
+                         texture_info.GetTlutFormat(),
+                         ShouldUseLayeredPaletteConversion(*existing_entry,
+                                                           texture_info.GetTlutFormat()));
+    }
 
     if (decoded_entry)
       return decoded_entry;
@@ -1780,8 +2259,12 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
 
   if (unconverted_copy != m_textures_by_address.end())
   {
-    auto decoded_entry = ApplyPaletteToEntry(
-        unconverted_copy->second, texture_info.GetTlutAddress(), texture_info.GetTlutFormat());
+    const auto [decoded_entry, texel_buffer_offset] =
+        CreatePaletteEntryWithOffset(unconverted_copy->second, texture_info.GetTlutAddress());
+    RenderPaletteEntry(texel_buffer_offset, decoded_entry, unconverted_copy->second->texture.get(),
+                       texture_info.GetTlutFormat(),
+                       ShouldUseLayeredPaletteConversion(*unconverted_copy->second,
+                                                         texture_info.GetTlutFormat()));
 
     if (decoded_entry)
     {
@@ -1871,9 +2354,12 @@ RcTcacheEntry TextureCacheBase::GetTexture(const int textureCacheSafetyColorSamp
       CreateTextureEntry(TextureCreationInfo{base_hash, full_hash, bytes_per_block, palette_size},
                          texture_info, textureCacheSafetyColorSampleSize, custom_texture_data.get(),
                          has_arbitrary_mipmaps, skip_texture_dump);
+  // No texture could be created (a lost GPU device).
+  if (!entry) [[unlikely]]
+    return entry;
   entry->hires_texture = std::move(hires_texture);
   entry->last_load_time = load_time;
-  entry->texture_info_name = std::move(texture_name);
+  entry->SetTextureInfoName(std::move(texture_name));
   return entry;
 }
 
@@ -1991,6 +2477,8 @@ RcTcacheEntry TextureCacheBase::CreateTextureEntry(
 
     for (const auto& mip_level : texture_info.GetMipMapLevels())
     {
+      if (no_mips)
+        break;
       if (!mip_level.IsDataValid())
       {
         ERROR_LOG_FMT(VIDEO, "Trying to use an invalid mipmap address {:#010x}",
@@ -2076,6 +2564,12 @@ RcTcacheEntry TextureCacheBase::CreateTextureEntry(
 static void GetDisplayRectForXFBEntry(TCacheEntry* entry, u32 width, u32 height,
                                       MathUtil::Rectangle<int>* display_rect)
 {
+  // VR: the eye projections fill the scene's lines, which this copy spread over all of its own.
+  // The VI may show fewer (the Trilogy's 448 of 480, with ImmediateXFB off): showing only those
+  // would crop and stretch the eyes' picture, and the world would swim as the head turns.
+  if (entry->vr_scene_fills_copy)
+    height = entry->native_height;
+
   // Scale the sub-rectangle to the full resolution of the texture.
   display_rect->left = 0;
   display_rect->top = 0;
@@ -2098,6 +2592,9 @@ RcTcacheEntry TextureCacheBase::GetXFBTexture(u32 address, u32 width, u32 height
     return {};
   }
 
+  m_vr_presents_since_xfb_copy =
+      std::min(m_vr_presents_since_xfb_copy + 1, MAX_VR_RECENT_XFB_PRESENTS + 1);
+
   // Do we currently have a mutable version of this XFB copy in VRAM?
   RcTcacheEntry entry = GetXFBFromCache(address, width, height, stride);
   if (entry && !entry->IsLocked())
@@ -2112,10 +2609,21 @@ RcTcacheEntry TextureCacheBase::GetXFBTexture(u32 address, u32 width, u32 height
     return entry;
   }
 
+#ifdef ENABLE_VR
+  // The game's copy of this frame, which later copies made the cache drop.
+  if (RcTcacheEntry recent = GetVRRecentXFBCopy(address, width, height, stride))
+  {
+    GetDisplayRectForXFBEntry(recent.get(), width, height, display_rect);
+    return recent;
+  }
+#endif
+
   // Create a new VRAM texture, and fill it with the data from guest RAM.
   entry = AllocateCacheEntry(TextureConfig(width, height, 1, 1, 1, AbstractTextureFormat::RGBA8,
                                            AbstractTextureFlag_RenderTarget,
                                            AbstractTextureType::Texture_2DArray));
+  if (!entry) [[unlikely]]
+    return entry;
 
   entry->SetGeneralParameters(address, total_size,
                               TextureAndTLUTFormat(TextureFormat::XFB, TLUTFormat::IA8), true);
@@ -2152,7 +2660,7 @@ RcTcacheEntry TextureCacheBase::GetXFBTexture(u32 address, u32 width, u32 height
     const std::string id = fmt::format("{}x{}", width, height);
     if (g_ActiveConfig.bGraphicMods)
     {
-      entry->texture_info_name = fmt::format("{}_{}", XFB_DUMP_PREFIX, id);
+      entry->SetTextureInfoName(fmt::format("{}_{}", XFB_DUMP_PREFIX, id));
     }
 
     if (g_ActiveConfig.bDumpXFBTarget)
@@ -2198,6 +2706,25 @@ RcTcacheEntry TextureCacheBase::GetXFBFromCache(u32 address, u32 width, u32 heig
     ++iter;
   }
 
+  return {};
+}
+
+RcTcacheEntry TextureCacheBase::GetVRRecentXFBCopy(u32 address, u32 width, u32 height,
+                                                   u32 stride) const
+{
+  if (!g_ActiveConfig.VRSessionActive() ||
+      m_vr_presents_since_xfb_copy > MAX_VR_RECENT_XFB_PRESENTS)
+  {
+    return {};
+  }
+  for (const RcTcacheEntry& entry : m_vr_recent_xfb_copies)
+  {
+    if (entry && entry->addr == address && entry->memory_stride == stride &&
+        entry->native_width >= width && entry->native_height >= height)
+    {
+      return entry;
+    }
+  }
   return {};
 }
 
@@ -2401,13 +2928,19 @@ bool TextureCacheBase::IsMetroidPrime1ThermalStereoSourceCandidate(u32 width, u3
   return !is_depth_copy && !is_xfb_copy && width == 640 && height == 448 && layers >= 2;
 }
 
-void TextureCacheBase::CopyRenderTargetToTexture(
-    u32 dstAddr, EFBCopyFormat dstFormat, u32 width, u32 height, u32 dstStride, bool is_depth_copy,
-    const MathUtil::Rectangle<int>& srcRect, bool isIntensity, bool scaleByHalf, float y_scale,
-    float gamma, bool clamp_top, bool clamp_bottom,
-    const CopyFilterCoefficients::Values& filter_coefficients,
-    const MathUtil::Rectangle<int>* vram_source_rect)
+void TextureCacheBase::CopyRenderTargetToTexture(FramebufferCopyResolvedData& resolved_data)
 {
+  // A lost GPU device copies nothing (VideoCommon::ReportGPUDeviceLost).
+  if (VideoCommon::IsGPUDeviceLost()) [[unlikely]]
+    return;
+
+  if (resolved_data.is_xfb)
+    ++m_xfb_copy_count;
+  const bool of_3d_render_target = std::exchange(m_vr_render_target_3d_drawn, false);
+  const bool render_target_2d = std::exchange(m_vr_render_target_2d_drawn, false);
+  const bool render_target_eye_view = std::exchange(m_vr_render_target_eye_view, false);
+  const bool of_2d_picture = render_target_2d && !render_target_eye_view && !of_3d_render_target;
+
   // Emulation methods:
   //
   // - EFB to RAM:
@@ -2466,333 +2999,168 @@ void TextureCacheBase::CopyRenderTargetToTexture(
   //
   // Disadvantage of all methods: Calling this function requires the GPU to perform a pipeline flush
   // which stalls any further CPU processing.
-  const bool is_xfb_copy = !is_depth_copy && !isIntensity && dstFormat == EFBCopyFormat::XFB;
-  bool copy_to_vram = g_backend_info.bSupportsCopyToVram && !g_ActiveConfig.bDisableCopyToVRAM;
-  bool copy_to_ram =
-      !(is_xfb_copy ? g_ActiveConfig.bSkipXFBCopyToRam : g_ActiveConfig.bSkipEFBCopyToRam) ||
-      !copy_to_vram;
-
-  // tex_w and tex_h are the native size of the texture in the GC memory.
-  // The size scaled_* represents the emulated texture. Those differ
-  // because of upscaling and because of yscaling of XFB copies.
-  // For the latter, we keep the EFB resolution for the virtual XFB blit.
-  u32 tex_w = width;
-  u32 tex_h = height;
-  u32 scaled_tex_w = g_framebuffer_manager->EFBToScaledX(width);
-  u32 scaled_tex_h = g_framebuffer_manager->EFBToScaledY(height);
-
-  if (scaleByHalf)
-  {
-    tex_w /= 2;
-    tex_h /= 2;
-    scaled_tex_w /= 2;
-    scaled_tex_h /= 2;
-  }
-
-  if (!is_xfb_copy && !g_ActiveConfig.bCopyEFBScaled)
-  {
-    // No upscaling
-    scaled_tex_w = tex_w;
-    scaled_tex_h = tex_h;
-  }
-
-  // Get the base (in memory) format of this efb copy.
-  TextureFormat baseFormat = TexDecoder_GetEFBCopyBaseFormat(dstFormat);
-
-  u32 blockH = TexDecoder_GetBlockHeightInTexels(baseFormat);
-  const u32 blockW = TexDecoder_GetBlockWidthInTexels(baseFormat);
-
-  // Round up source height to multiple of block size
-  u32 actualHeight = Common::AlignUp(tex_h, blockH);
-  const u32 actualWidth = Common::AlignUp(tex_w, blockW);
-
-  u32 num_blocks_y = actualHeight / blockH;
-  const u32 num_blocks_x = actualWidth / blockW;
-
-  // RGBA takes two cache lines per block; all others take one
-  const u32 bytes_per_block = baseFormat == TextureFormat::RGBA8 ? 64 : 32;
-
-  const u32 bytes_per_row = num_blocks_x * bytes_per_block;
-  const u32 covered_range = num_blocks_y * dstStride;
 
   auto& system = Core::System::GetInstance();
   auto& memory = system.GetMemory();
-  u8* dst = memory.GetPointerForRange(dstAddr, covered_range);
+  u8* dst = memory.GetPointerForRange(resolved_data.source_data.dest_address,
+                                      resolved_data.covered_range);
   if (dst == nullptr)
   {
-    ERROR_LOG_FMT(VIDEO, "Trying to copy from EFB to invalid address {:#010x}", dstAddr);
+    ERROR_LOG_FMT(VIDEO, "Trying to copy from EFB to invalid address {:#010x}",
+                  resolved_data.source_data.dest_address);
     return;
   }
 
   if (g_ActiveConfig.bGraphicMods)
   {
     FBInfo info;
-    info.m_width = tex_w;
-    info.m_height = tex_h;
-    info.m_texture_format = baseFormat;
-    if (is_xfb_copy)
+    info.m_width = resolved_data.memory_width;
+    info.m_height = resolved_data.memory_height;
+    info.m_texture_format = resolved_data.memory_format;
+    if (resolved_data.is_xfb)
     {
       for (const auto& action : g_graphics_mod_manager->GetXFBActions(info))
       {
-        action->OnXFB();
+        action->BeforeXFB();
       }
     }
     else
     {
       bool skip = false;
-      GraphicsModActionData::EFB efb{tex_w, tex_h, &skip, &scaled_tex_w, &scaled_tex_h};
+      GraphicsModActionData::PreEFB efb{resolved_data.memory_width, resolved_data.memory_height,
+                                        &skip, &resolved_data.scaled_memory_width,
+                                        &resolved_data.scaled_memory_height};
       for (const auto& action : g_graphics_mod_manager->GetEFBActions(info))
       {
-        action->OnEFB(&efb);
+        action->BeforeEFB(&efb);
       }
       if (skip == true)
       {
-        if (copy_to_ram)
-          UninitializeEFBMemory(dst, dstStride, bytes_per_row, num_blocks_y);
+        if (resolved_data.copy_to_ram)
+        {
+          UninitializeEFBMemory(dst, resolved_data.source_data.dest_stride,
+                                resolved_data.bytes_per_row, resolved_data.num_blocks_y);
+        }
         return;
       }
     }
   }
 
-  if (dstStride < bytes_per_row)
+#ifdef ENABLE_VR
+  // A reticle's block, read where the left eye shows it. The game may also draw it (the scan
+  // box's magnified view of Metroid Prime Trilogy, or Metroid Prime's head-locked scan window):
+  // out of the 3D scene, its texture takes the same block, the left eye's in both eyes. Only a
+  // centred block's (those scan views are centred, even when the Trilogy's pointer moves): Echoes'
+  // sun glare test copies a block around the sun and draws it back in place over its test quad,
+  // which a moved texture turned into a bright rectangle.
+  const std::optional<VRGazeCopyRect> gaze = GetVRGazeRamCopyRect(resolved_data);
+  const std::optional<MathUtil::Rectangle<int>> gaze_rect =
+      gaze ? std::optional(gaze->rect) : std::nullopt;
+  if (gaze && gaze->centred)
   {
-    // This kind of efb copy results in a scrambled image.
-    // I'm pretty sure no game actually wants to do this, it might be caused by a
-    // programming bug in the game, or a CPU/Bounding box emulation issue with dolphin.
-    // The copy_to_ram code path above handles this "correctly" and scrambles the image
-    // but the copy_to_vram code path just saves and uses unscrambled texture instead.
-
-    // To avoid a "incorrect" result, we simply skip doing the copy_to_vram code path
-    // so if the game does try to use the scrambled texture, dolphin will grab the scrambled
-    // texture (or black if copy_to_ram is also disabled) out of ram.
-    ERROR_LOG_FMT(VIDEO, "Memory stride too small ({} < {})", dstStride, bytes_per_row);
-    copy_to_vram = false;
+    resolved_data.source_data.vr_vram_src_rect = gaze_rect;
+    resolved_data.source_data.vr_vram_mono = true;
   }
-
-  // We also linear filtering for both box filtering and downsampling higher resolutions to 1x.
-  // TODO: This only produces perfect downsampling for 2x IR, other resolutions will need more
-  //       complex down filtering to average all pixels and produce the correct result.
-  const bool linear_filter =
-      !is_depth_copy &&
-      (scaleByHalf || g_framebuffer_manager->GetEFBScale() != 1 || y_scale > 1.0f);
-  const MathUtil::Rectangle<int>& vram_src_rect =
-      vram_source_rect ? *vram_source_rect : srcRect;
-  const bool vram_linear_filter =
-      linear_filter || (vram_source_rect && (vram_src_rect.GetWidth() != srcRect.GetWidth() ||
-                                             vram_src_rect.GetHeight() != srcRect.GetHeight()));
+  const std::optional<std::array<MathUtil::Rectangle<int>, 2>> per_eye_rects =
+      gaze && gaze->centred ? std::nullopt : GetVRPerEyeCopyRects(resolved_data);
+#endif
 
   RcTcacheEntry entry;
-  if (copy_to_vram)
+  if (resolved_data.copy_to_vram)
   {
-    // create the texture
-    const TextureConfig config(scaled_tex_w, scaled_tex_h, 1, g_framebuffer_manager->GetEFBLayers(),
-                               1, AbstractTextureFormat::RGBA8, AbstractTextureFlag_RenderTarget,
-                               AbstractTextureType::Texture_2DArray);
-    entry = AllocateCacheEntry(config);
+    entry = SetupCopyEntry(g_framebuffer_manager.get(), resolved_data);
+
     if (entry)
     {
-      entry->SetGeneralParameters(dstAddr, 0, baseFormat, is_xfb_copy);
-      entry->SetDimensions(tex_w, tex_h, 1);
-      entry->frameCount = FRAMECOUNT_INVALID;
-      if (is_xfb_copy)
-      {
-        entry->should_force_safe_hashing = is_xfb_copy;
-        entry->SetXfbCopy(dstStride);
-      }
-      else
-      {
-        entry->SetEfbCopy(dstStride);
-      }
-      entry->may_have_overlapping_textures = false;
-      entry->is_custom_tex = false;
-
-      // VR: optionally clear EFB copies to transparent instead of copying framebuffer content.
-      // Two mechanisms:
-      // 1. Size-based: clears copies whose native width >= configured threshold (0 = disabled).
-      // 2. Element-based: armed by an Element Group Override with Clear EFB (matched on the full
-      //    element signature, so only the targeted element arms it).
-      // Evaluate all clears (don't short-circuit) so each consumes its own pending flag every copy.
-      const int clear_min = g_ActiveConfig.vr_clear_efb_min_width;
-      const bool size_clear = !is_xfb_copy && clear_min > 0 &&
-                              static_cast<int>(width) >= clear_min;
-      const bool element_clear = !is_xfb_copy &&
-                                 ElementsGroupManager::GetInstance().ShouldClearEFBCopy(
-                                     static_cast<int>(width));
-      if ((size_clear || element_clear) &&
-          g_ActiveConfig.stereo_mode == StereoMode::OpenXR)
-      {
-        g_gfx->SetAndClearFramebuffer(entry->framebuffer.get(),
-                                      {{0.0f, 0.0f, 0.0f, 0.0f}});
-      }
-      else
-      {
-        CopyEFBToCacheEntry(entry, is_depth_copy, vram_src_rect, scaleByHalf, vram_linear_filter,
-                            dstFormat, isIntensity, gamma, clamp_top, clamp_bottom,
-                            GetVRAMCopyFilterCoefficients(filter_coefficients));
-      }
-
-      if (is_xfb_copy && (g_ActiveConfig.bDumpXFBTarget || g_ActiveConfig.bGraphicMods))
-      {
-        const std::string id = fmt::format("{}x{}", tex_w, tex_h);
-        if (g_ActiveConfig.bGraphicMods)
-        {
-          entry->texture_info_name = fmt::format("{}_{}", XFB_DUMP_PREFIX, id);
-        }
-
-        if (g_ActiveConfig.bDumpXFBTarget)
-        {
-          entry->texture->Save(fmt::format("{}{}_n{:06}_{}.png",
-                                           File::GetUserPath(D_DUMPTEXTURES_IDX), XFB_DUMP_PREFIX,
-                                           xfb_count++, id),
-                               0);
-        }
-      }
-      else if (g_ActiveConfig.bDumpEFBTarget || g_ActiveConfig.bGraphicMods)
-      {
-        const std::string id = fmt::format("{}x{}_{}", tex_w, tex_h, static_cast<int>(baseFormat));
-        if (g_ActiveConfig.bGraphicMods)
-        {
-          entry->texture_info_name = fmt::format("{}_{}", EFB_DUMP_PREFIX, id);
-        }
-
-        if (g_ActiveConfig.bDumpEFBTarget)
-        {
-          static int efb_count = 0;
-          entry->texture->Save(fmt::format("{}{}_n{:06}_{}.png",
-                                           File::GetUserPath(D_DUMPTEXTURES_IDX), EFB_DUMP_PREFIX,
-                                           efb_count++, id),
-                               0);
-        }
-      }
+      entry->vr_copy_of_3d_render_target = of_3d_render_target && !resolved_data.is_xfb;
+      entry->vr_copy_of_2d_picture = of_2d_picture && !resolved_data.is_xfb;
+      CopyRenderTargetToVRam(entry, g_framebuffer_manager.get(), resolved_data);
+#ifdef ENABLE_VR
+      entry->vr_eye_offsets.reset();
+      if (per_eye_rects)
+        CopyVRPerEyeBlock(entry, resolved_data, *per_eye_rects);
+#endif
     }
   }
 
-  if (copy_to_ram)
+  if (resolved_data.copy_to_ram)
   {
-    const std::array<u32, 3> coefficients = GetRAMCopyFilterCoefficients(filter_coefficients);
-    PixelFormat srcFormat = bpmem.zcontrol.pixel_format;
-    EFBCopyParams format(srcFormat, dstFormat, is_depth_copy, isIntensity,
-                         AllCopyFilterCoefsNeeded(coefficients),
-                         CopyFilterCanOverflow(coefficients), gamma != 1.0);
-
-    std::unique_ptr<AbstractStagingTexture> staging_texture = GetEFBCopyStagingTexture();
-    if (staging_texture)
-    {
-      CopyEFB(staging_texture.get(), format, tex_w, bytes_per_row, num_blocks_y, dstStride, srcRect,
-              scaleByHalf, linear_filter, y_scale, gamma, clamp_top, clamp_bottom, coefficients);
-
-      // We can't defer if there is no VRAM copy (since we need to update the hash).
-      if (!copy_to_vram || !g_ActiveConfig.bDeferEFBCopies)
-      {
-        // Immediately flush it.
-        WriteEFBCopyToRAM(dst, bytes_per_row / sizeof(u32), num_blocks_y, dstStride,
-                          std::move(staging_texture));
-      }
-      else
-      {
-        // Defer the flush until later.
-        entry->pending_efb_copy = std::move(staging_texture);
-        entry->pending_efb_copy_width = bytes_per_row / sizeof(u32);
-        entry->pending_efb_copy_height = num_blocks_y;
-        m_pending_efb_copies.push_back(entry);
-      }
-    }
+#ifdef ENABLE_VR
+    resolved_data.source_data.vr_ram_src_rect = gaze_rect;
+#endif
+    const bool defer_write = g_ActiveConfig.bDeferEFBCopies;
+    CopyRenderTargetToRam(entry, g_framebuffer_manager.get(), dst, resolved_data, defer_write);
   }
   else
   {
-    if (is_xfb_copy)
+    if (resolved_data.is_xfb)
     {
-      UninitializeXFBMemory(dst, dstStride, bytes_per_row, num_blocks_y);
+      UninitializeXFBMemory(dst, resolved_data.source_data.dest_stride, resolved_data.bytes_per_row,
+                            resolved_data.num_blocks_y);
     }
     else
     {
-      UninitializeEFBMemory(dst, dstStride, bytes_per_row, num_blocks_y);
+      UninitializeEFBMemory(dst, resolved_data.source_data.dest_stride, resolved_data.bytes_per_row,
+                            resolved_data.num_blocks_y);
     }
   }
 
-  // Invalidate all textures, if they are either fully overwritten by our efb copy, or if they
-  // have a different stride than our efb copy. Partly overwritten textures with the same stride
-  // as our efb copy are marked to check them for partial texture updates.
-  // TODO: The logic to detect overlapping strided efb copies is not 100% accurate.
-  bool strided_efb_copy = dstStride != bytes_per_row;
-  auto iter = FindOverlappingTextures(dstAddr, covered_range);
-  while (iter.first != iter.second)
+  FinalizeFramebufferCopy(entry, resolved_data);
+
+#ifdef ENABLE_VR
+  if (resolved_data.is_xfb && entry && g_ActiveConfig.VRSessionActive())
   {
-    RcTcacheEntry& overlapping_entry = iter.first->second;
-
-    if (overlapping_entry->addr == dstAddr && overlapping_entry->is_xfb_copy)
-    {
-      for (auto& reference : overlapping_entry->references)
-      {
-        reference->reference_changed = true;
-      }
-    }
-
-    if (overlapping_entry->OverlapsMemoryRange(dstAddr, covered_range))
-    {
-      u32 overlap_range = std::min(overlapping_entry->addr + overlapping_entry->size_in_bytes,
-                                   dstAddr + covered_range) -
-                          std::max(overlapping_entry->addr, dstAddr);
-      if (!copy_to_vram || overlapping_entry->memory_stride != dstStride ||
-          (!strided_efb_copy && overlapping_entry->size_in_bytes == overlap_range) ||
-          (strided_efb_copy && overlapping_entry->size_in_bytes == overlap_range &&
-           overlapping_entry->addr == dstAddr))
-      {
-        // Pending EFB copies which are completely covered by this new copy can simply be tossed,
-        // instead of having to flush them later on, since this copy will write over everything.
-        iter.first = InvalidateTexture(iter.first, true);
-        continue;
-      }
-
-      // We don't want to change the may_have_overlapping_textures flag on XFB container entries
-      // because otherwise they can't be re-used/updated, leaking textures for several frames.
-      if (!overlapping_entry->is_xfb_container)
-        overlapping_entry->may_have_overlapping_textures = true;
-
-      // There are cases (Rogue Squadron 2 / Texas Holdem on Wiiware) where
-      // for xfb copies the textures overlap which causes the hash of the first copy
-      // to be different (from when it was originally created).  This has no implications
-      // for XFB2Tex because the underlying memory doesn't change (dummy values) but
-      // can affect XFB2Ram when we compare the texture cache copy hash with the
-      // newly computed hash
-      // By calculating the hash when we receive overlapping xfbs, we are able
-      // to mitigate this
-      if (overlapping_entry->is_xfb_copy && copy_to_ram)
-      {
-        overlapping_entry->hash = overlapping_entry->CalculateHash();
-      }
-
-      // Do not load textures by hash, if they were at least partly overwritten by an efb copy.
-      // In this case, comparing the hash is not enough to check, if two textures are identical.
-      if (overlapping_entry->textures_by_hash_iter != m_textures_by_hash.end())
-      {
-        m_textures_by_hash.erase(overlapping_entry->textures_by_hash_iter);
-        overlapping_entry->textures_by_hash_iter = m_textures_by_hash.end();
-      }
-    }
-    ++iter.first;
+    std::shift_right(m_vr_recent_xfb_copies.begin(), m_vr_recent_xfb_copies.end(), 1);
+    m_vr_recent_xfb_copies[0] = entry;
+    m_vr_presents_since_xfb_copy = 0;
   }
 
-  if (OpcodeDecoder::g_record_fifo_data)
+  // The displayed region for the agent's captures outside a VR session (VRFrameRegion is only
+  // latched in one).
+  if (resolved_data.is_xfb)
   {
-    // Mark the memory behind this efb copy as dynamically generated for the Fifo log
-    u32 address = dstAddr;
-    for (u32 i = 0; i < num_blocks_y; i++)
-    {
-      Core::System::GetInstance().GetFifoRecorder().UseMemory(address, bytes_per_row,
-                                                              MemoryUpdate::Type::TextureMap, true);
-      address += dstStride;
-    }
+    const MathUtil::Rectangle<int>& xfb_rect = resolved_data.source_data.src_rect;
+    VR::AgentCapture::NoteXFBCopyRegion(xfb_rect.left, xfb_rect.top, xfb_rect.right,
+                                        xfb_rect.bottom);
   }
 
-  // Even if the copy is deferred, still compute the hash. This way if the copy is used as a texture
-  // in a subsequent draw before it is flushed, it will have the same hash.
-  if (entry)
+  // The agent server's capture lists the copies between the draws, with the texture they made.
+  if (VR::AgentCapture::IsCapturing()) [[unlikely]]
   {
-    const u64 hash = entry->CalculateHash();
-    entry->SetHashes(hash, hash);
-    m_textures_by_address.emplace(dstAddr, std::move(entry));
+    const FramebufferCopyRawData& source = resolved_data.source_data;
+    // Draws bind the copy under the name Load gives it when first sampled: an XXH64 of its RAM,
+    // which holds the placeholder written above when the copy is kept as a texture only. A copy
+    // the game samples in another format or size gets another name.
+    u64 texture = 0;
+    if (entry && !resolved_data.is_xfb)
+    {
+      const TextureInfo info(0, memory.GetSpanForAddress(source.dest_address), {},
+                             source.dest_address, resolved_data.memory_format, TLUTFormat::IA8,
+                             resolved_data.memory_width, resolved_data.memory_height, false, {}, {},
+                             std::nullopt);
+      texture = TextureInfo::ParseTextureHash(info.CalculateTextureName().GetFullName())
+                    .value_or(entry->GetOverrideHash());
+    }
+    VR::AgentCapture::RecordCopy({
+        .xfb = resolved_data.is_xfb,
+        .depth = source.is_depth_format,
+        .to_texture = entry != nullptr,
+        .to_ram = resolved_data.copy_to_ram,
+        .src_left = source.src_rect.left,
+        .src_top = source.src_rect.top,
+        .src_right = source.src_rect.right,
+        .src_bottom = source.src_rect.bottom,
+        .ram_moved = source.vr_ram_src_rect.has_value(),
+        .ram_left = source.vr_ram_src_rect ? source.vr_ram_src_rect->left : 0,
+        .ram_top = source.vr_ram_src_rect ? source.vr_ram_src_rect->top : 0,
+        .width = resolved_data.memory_width,
+        .height = resolved_data.memory_height,
+        .address = source.dest_address,
+        .format = static_cast<u32>(resolved_data.memory_format),
+        .texture = texture,
+    });
   }
+#endif
 }
 
 void TextureCacheBase::FlushEFBCopies()
@@ -2801,8 +3169,200 @@ void TextureCacheBase::FlushEFBCopies()
     return;
 
   for (auto& entry : m_pending_efb_copies)
-    FlushEFBCopy(entry.get());
+    WritePendingEFBCopy(entry.get());
   m_pending_efb_copies.clear();
+}
+
+bool TextureCacheBase::UseAsyncEFBCopies()
+{
+  return g_ActiveConfig.VRSessionActive() && g_ActiveConfig.vr_async_efb_copies;
+}
+
+u64 TextureCacheBase::HashGuestRange(u32 address, u32 size)
+{
+  auto& memory = Core::System::GetInstance().GetMemory();
+  const u8* const ptr = memory.GetPointerForRange(address, size);
+  return ptr ? Common::GetHash64(ptr, size, 0) : 0;
+}
+
+// The game waits for draw done or a PE token, then may read the EFB copies issued before it, so
+// these have always been written to guest RAM here, waiting for the GPU. Games that sync several
+// times per frame on copies the GPU is still rendering (Metroid Prime 3, Super Mario Sunshine at
+// high IR) serialize the CPU, video thread and GPU this way. With AsyncEFBCopies, a copy the GPU
+// has not finished is written when it completes instead, so the game can see it late; the guest
+// memory hash taken here lets the late write report a game write in between.
+void TextureCacheBase::FlushEFBCopiesAtSyncPoint()
+{
+  const bool diagnostics = g_ActiveConfig.vr_efb_copy_diagnostics;
+  if (diagnostics)
+  {
+    CheckDeliveredEFBCopies();
+    m_efb_copy_stats.sync_points++;
+    m_efb_copy_stats.pending_at_sync += static_cast<u32>(m_pending_efb_copies.size());
+  }
+
+  if (!UseAsyncEFBCopies())
+  {
+    if (diagnostics)
+    {
+      // The copies the flush below waits for: the ones AsyncEFBCopies would write late.
+      for (const auto& entry : m_pending_efb_copies)
+      {
+        if (!entry->pending_efb_copy->TryFlush())
+          m_efb_copy_stats.in_flight_at_sync++;
+      }
+    }
+    FlushEFBCopies();
+    return;
+  }
+
+  WriteCompletedEFBCopies();
+  if (m_pending_efb_copies.empty())
+    return;
+
+  const u64 now_us = Common::Timer::NowUs();
+  bool unsubmitted = false;
+  for (const auto& entry : m_pending_efb_copies)
+  {
+    m_efb_copy_stats.in_flight_at_sync++;
+    unsubmitted |= !entry->pending_efb_copy->IsCopySubmitted();
+    // An earlier sync point may already have passed this copy.
+    if (entry->pending_efb_copy_past_sync)
+      continue;
+    entry->pending_efb_copy_past_sync = true;
+    entry->pending_efb_copy_sync_hash = HashGuestRange(entry->addr, PendingEFBCopySize(*entry));
+    entry->pending_efb_copy_sync_time_us = now_us;
+    entry->pending_efb_copy_sync_frame = m_efb_copy_frame;
+  }
+
+  // A copy still in the command buffer being recorded never completes on its own.
+  if (unsubmitted)
+    g_gfx->Flush();
+}
+
+void TextureCacheBase::WriteCompletedEFBCopies()
+{
+  if (m_pending_efb_copies.empty() || !UseAsyncEFBCopies())
+    return;
+
+  // The GPU completes the copies in the order they were recorded, which is the list order, and
+  // overlapping copies must reach guest RAM in that order too.
+  auto it = m_pending_efb_copies.begin();
+  for (; it != m_pending_efb_copies.end(); ++it)
+  {
+    if (!(*it)->pending_efb_copy->TryFlush())
+      break;
+    WritePendingEFBCopy(it->get());
+  }
+  m_pending_efb_copies.erase(m_pending_efb_copies.begin(), it);
+}
+
+void TextureCacheBase::WritePendingEFBCopy(TCacheEntry* entry)
+{
+  const u32 address = entry->addr;
+  const u32 size = PendingEFBCopySize(*entry);
+
+  if (entry->pending_efb_copy_past_sync)
+  {
+    const u64 late_us = Common::Timer::NowUs() - entry->pending_efb_copy_sync_time_us;
+    m_efb_copy_stats.late_writes++;
+    m_efb_copy_stats.late_us_total += late_us;
+    m_efb_copy_stats.late_us_max = std::max(m_efb_copy_stats.late_us_max, late_us);
+    if (HashGuestRange(address, size) != entry->pending_efb_copy_sync_hash)
+    {
+      m_efb_copy_stats.conflicts++;
+      if (m_efb_copy_events_logged < MAX_EFB_COPY_EVENT_LOGS)
+      {
+        m_efb_copy_events_logged++;
+        WARN_LOG_FMT(VIDEO,
+                     "EFBCopyRAM: the game wrote to {:#010x}+{:#x} while its EFB copy was still on "
+                     "the GPU ({:.2f} ms after the sync point); the late write overwrites it.",
+                     address, size, late_us / 1000.0);
+      }
+    }
+    entry->pending_efb_copy_past_sync = false;
+  }
+
+  FlushEFBCopy(entry);
+
+  // This write is not a game write for later copies whose sync hash covers the same memory.
+  for (const auto& other : m_pending_efb_copies)
+  {
+    if (other.get() != entry && other->pending_efb_copy && other->pending_efb_copy_past_sync &&
+        RangesOverlap(address, size, other->addr, PendingEFBCopySize(*other)))
+    {
+      other->pending_efb_copy_sync_hash = HashGuestRange(other->addr, PendingEFBCopySize(*other));
+    }
+  }
+
+  if (g_ActiveConfig.vr_efb_copy_diagnostics)
+  {
+    std::erase_if(m_delivered_efb_copies, [&](const DeliveredEFBCopy& delivered) {
+      return RangesOverlap(address, size, delivered.address, delivered.size);
+    });
+    m_delivered_efb_copies.push_back({address, size, HashGuestRange(address, size),
+                                      m_efb_copy_frame});
+  }
+}
+
+void TextureCacheBase::CheckDeliveredEFBCopies()
+{
+  for (auto it = m_delivered_efb_copies.begin(); it != m_delivered_efb_copies.end();)
+  {
+    const u32 frames = m_efb_copy_frame - it->frame;
+    if (HashGuestRange(it->address, it->size) != it->hash)
+    {
+      m_efb_copy_stats.modified_after_delivery++;
+      if (m_efb_copy_events_logged < MAX_EFB_COPY_EVENT_LOGS)
+      {
+        m_efb_copy_events_logged++;
+        WARN_LOG_FMT(VIDEO,
+                     "EFBCopyRAM: the game modified the EFB copy at {:#010x}+{:#x} {} frame(s) "
+                     "after it was written to RAM.",
+                     it->address, it->size, frames);
+      }
+      it = m_delivered_efb_copies.erase(it);
+    }
+    else if (frames > MAX_ASYNC_EFB_COPY_FRAMES)
+    {
+      it = m_delivered_efb_copies.erase(it);
+    }
+    else
+    {
+      ++it;
+    }
+  }
+}
+
+void TextureCacheBase::UpdateEFBCopyStats()
+{
+  EFBCopyStats& stats = m_efb_copy_stats;
+  const u64 now_us = Common::Timer::NowUs();
+  if (stats.start_us == 0)
+    stats.start_us = now_us;
+  stats.frames++;
+  if (now_us - stats.start_us < 5'000'000)
+    return;
+
+  const bool async = UseAsyncEFBCopies();
+  if (g_ActiveConfig.vr_efb_copy_diagnostics || async)
+  {
+    const double frames = static_cast<double>(stats.frames);
+    const double seconds = (now_us - stats.start_us) / 1'000'000.0;
+    INFO_LOG_FMT(VIDEO,
+                 "EFBCopyRAM: {:.1f} f/s {} | to RAM/f={:.1f} ({:.0f} KiB/f) | sync points/f={:.1f} "
+                 "pending/f={:.1f} in flight/f={:.1f} | late writes/f={:.1f} avg={:.2f}ms "
+                 "max={:.2f}ms forced/f={:.2f} conflicts={} | modified after delivery={}",
+                 frames / seconds, async ? "async" : "blocking", stats.copies / frames,
+                 stats.bytes / 1024.0 / frames, stats.sync_points / frames,
+                 stats.pending_at_sync / frames, stats.in_flight_at_sync / frames,
+                 stats.late_writes / frames,
+                 stats.late_writes ? stats.late_us_total / 1000.0 / stats.late_writes : 0.0,
+                 stats.late_us_max / 1000.0, stats.forced_flushes / frames, stats.conflicts,
+                 stats.modified_after_delivery);
+  }
+  stats = {};
+  stats.start_us = now_us;
 }
 
 void TextureCacheBase::FlushStaleBinds()
@@ -2818,7 +3378,12 @@ void TextureCacheBase::WriteEFBCopyToRAM(u8* dst_ptr, u32 width, u32 height, u32
                                          std::unique_ptr<AbstractStagingTexture> staging_texture)
 {
   MathUtil::Rectangle<int> copy_rect(0, 0, static_cast<int>(width), static_cast<int>(height));
-  staging_texture->ReadTexels(copy_rect, dst_ptr, stride);
+  {
+    // ReadTexels() flushes the staging texture, waiting for the GPU copy if it is still running.
+    VideoCommon::GPUWaitStats::ScopedReason wait_reason(
+        VideoCommon::GPUWaitStats::Reason::EFBCopyToRAM);
+    staging_texture->ReadTexels(copy_rect, dst_ptr, stride);
+  }
   ReleaseEFBCopyStagingTexture(std::move(staging_texture));
 }
 
@@ -3118,12 +3683,11 @@ bool TextureCacheBase::CreateUtilityTextures()
   return true;
 }
 
-void TextureCacheBase::CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_copy,
-                                           const MathUtil::Rectangle<int>& src_rect,
-                                           bool scale_by_half, bool linear_filter,
-                                           EFBCopyFormat dst_format, bool is_intensity, float gamma,
-                                           bool clamp_top, bool clamp_bottom,
-                                           const std::array<u32, 3>& filter_coefficients)
+void TextureCacheBase::CopyEFBToCacheEntry(
+    RcTcacheEntry& entry, bool is_depth_copy, const MathUtil::Rectangle<int>& src_rect,
+    bool scale_by_half, bool linear_filter, EFBCopyFormat dst_format, bool is_intensity,
+    float gamma, bool clamp_top, bool clamp_bottom, const std::array<u32, 3>& filter_coefficients,
+    bool vr_mono_layers, const std::optional<MathUtil::Rectangle<int>>& vr_right_src_rect)
 {
   // Flush EFB pokes first, as they're expected to be included.
   g_framebuffer_manager->FlushEFBPokes();
@@ -3141,9 +3705,20 @@ void TextureCacheBase::CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_c
   const auto scaled_src_rect = g_framebuffer_manager->ConvertEFBRectangle(src_rect);
   const auto framebuffer_rect = g_gfx->ConvertFramebufferRectangle(
       scaled_src_rect, g_framebuffer_manager->GetEFBFramebuffer());
-  AbstractTexture* src_texture =
-      is_depth_copy ? g_framebuffer_manager->ResolveEFBDepthTexture(framebuffer_rect) :
-                      g_framebuffer_manager->ResolveEFBColorTexture(framebuffer_rect);
+  // VR: the right eye's layer from its own rectangle (PerEyeScreenCopies); both are resolved.
+  const auto right_framebuffer_rect =
+      vr_right_src_rect ? g_gfx->ConvertFramebufferRectangle(
+                              g_framebuffer_manager->ConvertEFBRectangle(*vr_right_src_rect),
+                              g_framebuffer_manager->GetEFBFramebuffer()) :
+                          framebuffer_rect;
+  const MathUtil::Rectangle<int> resolve_rect{
+      std::min(framebuffer_rect.left, right_framebuffer_rect.left),
+      std::min(framebuffer_rect.top, right_framebuffer_rect.top),
+      std::max(framebuffer_rect.right, right_framebuffer_rect.right),
+      std::max(framebuffer_rect.bottom, right_framebuffer_rect.bottom)};
+  AbstractTexture* src_texture = is_depth_copy ?
+                                     g_framebuffer_manager->ResolveEFBDepthTexture(resolve_rect) :
+                                     g_framebuffer_manager->ResolveEFBColorTexture(resolve_rect);
   AbstractTexture* coverage_texture = nullptr;
   if (!is_depth_copy && dst_format == EFBCopyFormat::XFB &&
       g_ActiveConfig.VRPassthroughEnabled())
@@ -3166,8 +3741,12 @@ void TextureCacheBase::CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_c
     float clamp_bottom;
     float pixel_height;
     float vr_scene_alpha;
+    float vr_layer_scale;
+    float vr_layer_offset_x;
+    float vr_layer_offset_y;
+    float vr_unpremultiply;
   };
-  Uniforms uniforms;
+  Uniforms uniforms = {};
   const float rcp_efb_width = 1.0f / static_cast<float>(g_framebuffer_manager->GetEFBWidth());
   const u32 efb_height = g_framebuffer_manager->GetEFBHeight();
   const float rcp_efb_height = 1.0f / static_cast<float>(efb_height);
@@ -3190,6 +3769,18 @@ void TextureCacheBase::CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_c
   uniforms.vr_scene_alpha = g_ActiveConfig.VRPassthroughEnabled() ?
                                 g_ActiveConfig.vr_passthrough_scene_opacity :
                                 1.0f;
+  // The source layer is the destination's times this: 0 copies the left eye into every layer.
+  uniforms.vr_layer_scale = vr_mono_layers ? 0.0f : 1.0f;
+  // The source position is moved by the layer times this: the right eye's rectangle.
+  uniforms.vr_layer_offset_x =
+      (right_framebuffer_rect.left - framebuffer_rect.left) * rcp_efb_width;
+  uniforms.vr_layer_offset_y = (right_framebuffer_rect.top - framebuffer_rect.top) * rcp_efb_height;
+  // A game's PassthroughGlows draws its camera windows black: where the camera feed shows
+  // through (coverage below 1), the colour is what was drawn over black, premultiplied by the
+  // coverage. The projection layer's alpha is unpremultiplied: divided back, a glow adds its own
+  // light over the camera feed and a translucent draw keeps its colour (VRCoverageGlow).
+  uniforms.vr_unpremultiply =
+      g_ActiveConfig.VRPassthroughEnabled() && g_ActiveConfig.vr_passthrough_glows ? 1.0f : 0.0f;
   g_vertex_manager->UploadUtilityUniforms(&uniforms, sizeof(uniforms));
 
   // Use the copy pipeline to render the VRAM copy.
@@ -3208,17 +3799,34 @@ void TextureCacheBase::CopyEFBToCacheEntry(RcTcacheEntry& entry, bool is_depth_c
   g_gfx->Draw(0, 3);
   g_gfx->EndUtilityDrawing();
   entry->texture->FinishedRendering();
+
+#ifdef ENABLE_VR
+  // VR frame interpolation: a replay of this frame makes the same copies from its own EFB (the
+  // effects drawn with them follow the blended scene), and ends with the same XFB copy pass.
+  if (dst_format == EFBCopyFormat::XFB && !is_depth_copy)
+  {
+    VR::FrameInterpolation::RecordXFBCopy(copy_pipeline, &uniforms, sizeof(uniforms), linear_filter,
+                                          resolve_rect, entry, coverage_texture != nullptr);
+  }
+  else
+  {
+    VR::FrameInterpolation::RecordTextureCopy(
+        copy_pipeline, &uniforms, sizeof(uniforms), linear_filter, resolve_rect, is_depth_copy,
+        *entry->texture, entry->addr, coverage_texture != nullptr);
+  }
+#endif
 }
 
-void TextureCacheBase::CopyEFB(AbstractStagingTexture* dst, const EFBCopyParams& params,
-                               u32 native_width, u32 bytes_per_row, u32 num_blocks_y,
-                               u32 memory_stride, const MathUtil::Rectangle<int>& src_rect,
-                               bool scale_by_half, bool linear_filter, float y_scale, float gamma,
-                               bool clamp_top, bool clamp_bottom,
-                               const std::array<u32, 3>& filter_coefficients)
+void TextureCacheBase::CopyEFB(AbstractStagingTexture* dst,
+                               FramebufferManager* frame_buffer_manager,
+                               const EFBCopyParams& params, u32 native_width, u32 bytes_per_row,
+                               u32 num_blocks_y, u32 memory_stride,
+                               const MathUtil::Rectangle<int>& src_rect, bool scale_by_half,
+                               bool linear_filter, float y_scale, float gamma, bool clamp_top,
+                               bool clamp_bottom, const std::array<u32, 3>& filter_coefficients)
 {
   // Flush EFB pokes first, as they're expected to be included.
-  g_framebuffer_manager->FlushEFBPokes();
+  frame_buffer_manager->FlushEFBPokes();
 
   // Get the pipeline which we will be using. If the compilation failed, this will be null.
   const AbstractPipeline* copy_pipeline = g_shader_cache->GetEFBCopyToRAMPipeline(params);
@@ -3228,12 +3836,12 @@ void TextureCacheBase::CopyEFB(AbstractStagingTexture* dst, const EFBCopyParams&
     return;
   }
 
-  const auto scaled_src_rect = g_framebuffer_manager->ConvertEFBRectangle(src_rect);
+  const auto scaled_src_rect = frame_buffer_manager->ConvertEFBRectangle(src_rect);
   const auto framebuffer_rect = g_gfx->ConvertFramebufferRectangle(
-      scaled_src_rect, g_framebuffer_manager->GetEFBFramebuffer());
+      scaled_src_rect, frame_buffer_manager->GetEFBFramebuffer());
   AbstractTexture* src_texture =
-      params.depth ? g_framebuffer_manager->ResolveEFBDepthTexture(framebuffer_rect) :
-                     g_framebuffer_manager->ResolveEFBColorTexture(framebuffer_rect);
+      params.depth ? frame_buffer_manager->ResolveEFBDepthTexture(framebuffer_rect) :
+                     frame_buffer_manager->ResolveEFBColorTexture(framebuffer_rect);
 
   g_gfx->BeginUtilityDrawing();
   src_texture->FinishedRendering();
@@ -3250,7 +3858,7 @@ void TextureCacheBase::CopyEFB(AbstractStagingTexture* dst, const EFBCopyParams&
     u32 padding;
   };
   Uniforms encoder_params;
-  const u32 efb_height = g_framebuffer_manager->GetEFBHeight();
+  const u32 efb_height = frame_buffer_manager->GetEFBHeight();
   const float rcp_efb_height = 1.0f / static_cast<float>(efb_height);
   encoder_params.position_uniform[0] = src_rect.left;
   encoder_params.position_uniform[1] = src_rect.top;
@@ -3285,6 +3893,9 @@ void TextureCacheBase::CopyEFB(AbstractStagingTexture* dst, const EFBCopyParams&
   g_gfx->Draw(0, 3);
   dst->CopyFromTexture(m_efb_encoding_texture.get(), encode_rect, 0, 0, encode_rect);
   g_gfx->EndUtilityDrawing();
+
+  // Rebind to a non global version...
+  frame_buffer_manager->BindEFBFramebuffer();
 
   // Flush if there's sufficient draws between this copy and the last.
   g_vertex_manager->OnEFBCopyToRAM();
@@ -3351,6 +3962,112 @@ bool TextureCacheBase::DecodeTextureOnGPU(RcTcacheEntry& entry, u32 dst_level, c
                                            dst_level);
   entry->texture->FinishedRendering();
   return true;
+}
+
+void TextureCacheBase::ApplyMaterialToCacheEntry(const VideoCommon::MaterialResource& material,
+                                                 TCacheEntry* entry)
+{
+  const auto material_data = material.GetData();
+  if (!material_data) [[unlikely]]
+    return;
+
+  // Make a copy, we can't write to our texture and use its framebuffer
+  // at the same time
+  auto new_entry = AllocateCacheEntry(entry->texture->GetConfig());
+  if (!new_entry) [[unlikely]]
+    return;
+  new_entry->SetGeneralParameters(entry->addr, entry->size_in_bytes, entry->format,
+                                  entry->should_force_safe_hashing);
+  new_entry->SetDimensions(entry->native_width, entry->native_height, 1);
+  new_entry->SetEfbCopy(entry->memory_stride);
+  new_entry->may_have_overlapping_textures = false;
+  new_entry->frameCount = FRAMECOUNT_INVALID;
+
+  g_gfx->BeginUtilityDrawing();
+  entry->texture->FinishedRendering();
+
+  const auto custom_uniforms = material_data->GetUniforms();
+
+  // Set up uniforms.
+  // TODO: this struct should be shared with post processing
+  struct Uniforms
+  {
+    std::array<float, 4> source_resolution;
+    std::array<float, 4> target_resolution;
+    std::array<float, 4> window_resolution;
+    std::array<float, 4> source_rectangle;
+    s32 source_layer;
+    s32 source_layer_pad[3];
+    u32 time;
+    u32 time_pad[3];
+    s32 graphics_api;
+    s32 graphics_api_pad[3];
+    u32 efb_scale;
+    u32 efb_scale_pad[3];
+  } uniforms;
+
+  const float rcp_src_width = 1.0f / entry->texture->GetWidth();
+  const float rcp_src_height = 1.0f / entry->texture->GetHeight();
+
+  uniforms.source_resolution = {static_cast<float>(entry->texture->GetWidth()),
+                                static_cast<float>(entry->texture->GetHeight()), rcp_src_width,
+                                rcp_src_height};
+
+  // The target resolution is the same here, since we're
+  // injecting into the texture
+  uniforms.target_resolution = uniforms.source_resolution;
+
+  const auto present_rect = g_presenter->GetTargetRectangle();
+  uniforms.window_resolution = {static_cast<float>(present_rect.GetWidth()),
+                                static_cast<float>(present_rect.GetHeight()),
+                                1.0f / static_cast<float>(present_rect.GetWidth()),
+                                1.0f / static_cast<float>(present_rect.GetHeight())};
+
+  uniforms.source_rectangle = {0, 0, 1, 1};
+  uniforms.source_layer = 0;
+  uniforms.time = 0;
+  uniforms.graphics_api = static_cast<s32>(g_backend_info.api_type);
+  uniforms.efb_scale = g_framebuffer_manager->GetEFBScale();
+
+  Common::UniqueBuffer<u8> uniform_buffer(custom_uniforms.size() + sizeof(uniforms));
+  std::memcpy(uniform_buffer.data(), &uniforms, sizeof(uniforms));
+  std::memcpy(uniform_buffer.data() + sizeof(uniforms), custom_uniforms.data(),
+              custom_uniforms.size());
+  g_vertex_manager->UploadUtilityUniforms(uniform_buffer.data(),
+                                          static_cast<u32>(uniform_buffer.size()));
+
+  // Set framebuffer and viewport based on new entry
+  g_gfx->SetAndDiscardFramebuffer(new_entry->framebuffer.get());
+  g_gfx->SetViewportAndScissor(new_entry->framebuffer->GetRect());
+  g_gfx->SetPipeline(material_data->GetPipeline());
+
+  g_gfx->SetTexture(0, entry->texture.get());
+  g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
+
+  for (const auto& texture : material_data->GetTextures())
+  {
+    g_gfx->SetTexture(texture.sampler_index, texture.texture);
+    g_gfx->SetSamplerState(texture.sampler_index, texture.sampler);
+  }
+
+  g_gfx->Draw(0, 3);
+  g_gfx->EndUtilityDrawing();
+
+  // Finish rendering new entry
+  new_entry->texture->FinishedRendering();
+
+  // Swap new entry and existing entry
+  std::swap(entry->texture, new_entry->texture);
+  std::swap(entry->framebuffer, new_entry->framebuffer);
+
+  // Return old entry to pool for use in another pass
+  // or future functionality
+  ReleaseToPool(new_entry.get());
+
+  if (auto* const next_material = material_data->GetNextMaterial(); next_material)
+  {
+    ApplyMaterialToCacheEntry(*next_material, entry);
+  }
 }
 
 u32 TCacheEntry::BytesPerRow() const
@@ -3462,4 +4179,361 @@ TextureCacheBase::TexPoolEntry::TexPoolEntry(std::unique_ptr<AbstractTexture> te
                                              std::unique_ptr<AbstractFramebuffer> fb)
     : texture(std::move(tex)), framebuffer(std::move(fb))
 {
+}
+
+FramebufferCopyResolvedData
+TextureCacheBase::ResolveFramebufferCopyData(const FramebufferCopyRawData& copy_data)
+{
+  FramebufferCopyResolvedData result;
+
+  result.is_xfb = !copy_data.is_depth_format && !copy_data.is_intensity_format &&
+                  copy_data.efbcopy_format == EFBCopyFormat::XFB;
+  result.copy_to_vram = g_backend_info.bSupportsCopyToVram && !g_ActiveConfig.bDisableCopyToVRAM;
+  result.copy_to_ram =
+      !(result.is_xfb ? g_ActiveConfig.bSkipXFBCopyToRam : g_ActiveConfig.bSkipEFBCopyToRam) ||
+      !result.copy_to_vram;
+
+  // memory_width and memory_height are the native size of the texture in the GC memory.
+  // The size scaled_* represents the emulated texture. Those differ
+  // because of upscaling and because of yscaling of XFB copies.
+  // For the latter, we keep the EFB resolution for the virtual XFB blit.
+  result.memory_width = copy_data.copy_width;
+  result.memory_height = copy_data.copy_height;
+  result.scaled_memory_width = g_framebuffer_manager->EFBToScaledX(copy_data.copy_width);
+  result.scaled_memory_height = g_framebuffer_manager->EFBToScaledY(copy_data.copy_height);
+
+  if (copy_data.half_scale)
+  {
+    result.memory_width /= 2;
+    result.memory_height /= 2;
+    result.scaled_memory_width /= 2;
+    result.scaled_memory_height /= 2;
+  }
+
+  if (!result.is_xfb && !g_ActiveConfig.bCopyEFBScaled)
+  {
+    // No upscaling
+    result.scaled_memory_width = result.memory_width;
+    result.scaled_memory_height = result.memory_height;
+  }
+
+  // Get the base (in memory) format of this efb copy.
+  result.memory_format = TexDecoder_GetEFBCopyBaseFormat(copy_data.efbcopy_format);
+
+  u32 blockH = TexDecoder_GetBlockHeightInTexels(result.memory_format);
+  const u32 blockW = TexDecoder_GetBlockWidthInTexels(result.memory_format);
+
+  // Round up source height to multiple of block size
+  u32 actualHeight = Common::AlignUp(result.memory_height, blockH);
+  const u32 actualWidth = Common::AlignUp(result.memory_width, blockW);
+
+  result.num_blocks_y = actualHeight / blockH;
+  const u32 num_blocks_x = actualWidth / blockW;
+
+  // RGBA takes two cache lines per block; all others take one
+  const u32 bytes_per_block = result.memory_format == TextureFormat::RGBA8 ? 64 : 32;
+
+  result.bytes_per_row = num_blocks_x * bytes_per_block;
+  result.covered_range = result.num_blocks_y * copy_data.dest_stride;
+
+  // We also linear filtering for both box filtering and downsampling higher resolutions to 1x.
+  // TODO: This only produces perfect downsampling for 2x IR, other resolutions will need more
+  //       complex down filtering to average all pixels and produce the correct result.
+  result.linear_filter = !copy_data.is_depth_format &&
+                         (copy_data.half_scale || g_framebuffer_manager->GetEFBScale() != 1 ||
+                          copy_data.y_scale > 1.0f);
+
+  if (copy_data.dest_stride < result.bytes_per_row)
+  {
+    // This kind of efb copy results in a scrambled image.
+    // I'm pretty sure no game actually wants to do this, it might be caused by a
+    // programming bug in the game, or a CPU/Bounding box emulation issue with dolphin.
+    // The copy_to_ram code path above handles this "correctly" and scrambles the image
+    // but the copy_to_vram code path just saves and uses unscrambled texture instead.
+
+    // To avoid a "incorrect" result, we simply skip doing the copy_to_vram code path
+    // so if the game does try to use the scrambled texture, dolphin will grab the scrambled
+    // texture (or black if copy_to_ram is also disabled) out of ram.
+    ERROR_LOG_FMT(VIDEO, "Memory stride too small ({} < {})", copy_data.dest_stride,
+                  result.bytes_per_row);
+    result.copy_to_vram = false;
+  }
+
+  result.pixel_format = bpmem.zcontrol.pixel_format;
+
+  // Copy the remaining fields from the raw data:
+  result.source_data = copy_data;
+
+  return result;
+}
+
+RcTcacheEntry TextureCacheBase::SetupCopyEntry(FramebufferManager* frame_buffer_manager,
+                                               const FramebufferCopyResolvedData& resolved_data)
+{
+  // create the texture
+  const TextureConfig config(resolved_data.scaled_memory_width, resolved_data.scaled_memory_height,
+                             1, frame_buffer_manager->GetEFBLayers(), 1,
+                             AbstractTextureFormat::RGBA8, AbstractTextureFlag_RenderTarget,
+                             AbstractTextureType::Texture_2DArray);
+  RcTcacheEntry entry = AllocateCacheEntry(config);
+  if (entry)
+  {
+    entry->SetGeneralParameters(resolved_data.source_data.dest_address, 0,
+                                resolved_data.memory_format, resolved_data.is_xfb);
+    entry->SetDimensions(resolved_data.memory_width, resolved_data.memory_height, 1);
+    entry->frameCount = FRAMECOUNT_INVALID;
+    if (resolved_data.is_xfb)
+    {
+      entry->should_force_safe_hashing = resolved_data.is_xfb;
+      entry->SetXfbCopy(resolved_data.source_data.dest_stride);
+      entry->vr_scene_fills_copy = resolved_data.source_data.vr_vram_src_rect.has_value();
+    }
+    else
+    {
+      entry->SetEfbCopy(resolved_data.source_data.dest_stride);
+      entry->vr_copy_src_rect = resolved_data.source_data.src_rect;
+      entry->vr_copy_xfb_count = m_xfb_copy_count;
+    }
+    entry->may_have_overlapping_textures = false;
+    entry->is_custom_tex = false;
+
+    if (g_ActiveConfig.bGraphicMods)
+    {
+      if (resolved_data.is_xfb)
+      {
+        const std::string id =
+            fmt::format("{}x{}", resolved_data.memory_width, resolved_data.memory_height);
+        entry->SetTextureInfoName(fmt::format("{}_{}", XFB_DUMP_PREFIX, id));
+      }
+      else
+      {
+        const std::string id =
+            fmt::format("{}x{}_{}", resolved_data.memory_width, resolved_data.memory_height,
+                        static_cast<int>(resolved_data.memory_format));
+        entry->SetTextureInfoName(fmt::format("{}_{}", EFB_DUMP_PREFIX, id));
+      }
+    }
+  }
+  return entry;
+}
+
+void TextureCacheBase::CopyRenderTargetToVRam(RcTcacheEntry& entry,
+                                              FramebufferManager* frame_buffer_manager,
+                                              const FramebufferCopyResolvedData& resolved_data)
+{
+  const FramebufferCopyRawData& source = resolved_data.source_data;
+
+  // VR: the VRAM copy may read the presentation region instead of the copy rect (cinematic-bar
+  // fix); resampling a differently sized region needs linear filtering.
+  const MathUtil::Rectangle<int>& vram_src_rect =
+      source.vr_vram_src_rect ? *source.vr_vram_src_rect : source.src_rect;
+  const bool vram_linear_filter =
+      resolved_data.linear_filter ||
+      (source.vr_vram_src_rect && (vram_src_rect.GetWidth() != source.src_rect.GetWidth() ||
+                                   vram_src_rect.GetHeight() != source.src_rect.GetHeight()));
+
+  // VR: optionally clear EFB copies to transparent instead of copying framebuffer content.
+  // Two mechanisms:
+  // 1. Size-based: clears copies whose native width >= configured threshold (0 = disabled).
+  // 2. Element-based: armed by an Element Group Override with Clear EFB (matched on the full
+  //    element signature, so only the targeted element arms it).
+  // Evaluate all clears (don't short-circuit) so each consumes its own pending flag every copy.
+  const int clear_min = g_ActiveConfig.vr_clear_efb_min_width;
+  const bool size_clear =
+      !resolved_data.is_xfb && clear_min > 0 && static_cast<int>(source.copy_width) >= clear_min;
+  const bool element_clear =
+      !resolved_data.is_xfb &&
+      ElementsGroupManager::GetInstance().ShouldClearEFBCopy(static_cast<int>(source.copy_width));
+  if ((size_clear || element_clear) && g_ActiveConfig.stereo_mode == StereoMode::OpenXR)
+  {
+    g_gfx->SetAndClearFramebuffer(entry->framebuffer.get(), {{0.0f, 0.0f, 0.0f, 0.0f}});
+  }
+  else
+  {
+    CopyEFBToCacheEntry(entry, source.is_depth_format, vram_src_rect, source.half_scale,
+                        vram_linear_filter, source.efbcopy_format, source.is_intensity_format,
+                        source.gamma, source.clamp_top, source.clamp_bottom,
+                        GetVRAMCopyFilterCoefficients(source.filter_coefficients),
+                        source.vr_vram_mono, std::nullopt);
+  }
+
+  if (g_ActiveConfig.bGraphicMods)
+  {
+    FBInfo info;
+    info.m_width = resolved_data.memory_width;
+    info.m_height = resolved_data.memory_height;
+    info.m_texture_format = resolved_data.memory_format;
+    if (!resolved_data.is_xfb)
+    {
+      GraphicsModActionData::PostEFB efb;
+      for (const auto& action : g_graphics_mod_manager->GetEFBActions(info))
+      {
+        action->AfterEFB(&efb);
+        if (efb.material)
+        {
+          ApplyMaterialToCacheEntry(*efb.material, entry.get());
+        }
+      }
+    }
+  }
+
+  if (g_ActiveConfig.bDumpXFBTarget)
+  {
+    const std::string id =
+        fmt::format("{}x{}", resolved_data.memory_width, resolved_data.memory_height);
+    entry->texture->Save(fmt::format("{}{}_n{:06}_{}.png", File::GetUserPath(D_DUMPTEXTURES_IDX),
+                                     XFB_DUMP_PREFIX, xfb_count++, id),
+                         0);
+  }
+  else if (g_ActiveConfig.bDumpEFBTarget)
+  {
+    const std::string id =
+        fmt::format("{}x{}_{}", resolved_data.memory_width, resolved_data.memory_height,
+                    static_cast<int>(resolved_data.memory_format));
+    static int efb_count = 0;
+    entry->texture->Save(fmt::format("{}{}_n{:06}_{}.png", File::GetUserPath(D_DUMPTEXTURES_IDX),
+                                     EFB_DUMP_PREFIX, efb_count++, id),
+                         0);
+  }
+}
+
+void TextureCacheBase::CopyRenderTargetToRam(RcTcacheEntry& entry,
+                                             FramebufferManager* frame_buffer_manager, u8* dst,
+                                             const FramebufferCopyResolvedData& resolved_data,
+                                             bool defer_write)
+{
+  std::unique_ptr<AbstractStagingTexture> staging_texture = GetEFBCopyStagingTexture();
+  if (staging_texture)
+  {
+    const std::array<u32, 3> coefficients =
+        GetRAMCopyFilterCoefficients(resolved_data.source_data.filter_coefficients);
+    EFBCopyParams format(
+        resolved_data.pixel_format, resolved_data.source_data.efbcopy_format,
+        resolved_data.source_data.is_depth_format, resolved_data.source_data.is_intensity_format,
+        AllCopyFilterCoefsNeeded(coefficients), CopyFilterCanOverflow(coefficients),
+        resolved_data.source_data.gamma != 1.0);
+    CopyEFB(staging_texture.get(), frame_buffer_manager, format, resolved_data.memory_width,
+            resolved_data.bytes_per_row, resolved_data.num_blocks_y,
+            resolved_data.source_data.dest_stride,
+            resolved_data.source_data.vr_ram_src_rect.value_or(resolved_data.source_data.src_rect),
+            resolved_data.source_data.half_scale, resolved_data.linear_filter,
+            resolved_data.source_data.y_scale, resolved_data.source_data.gamma,
+            resolved_data.source_data.clamp_top, resolved_data.source_data.clamp_bottom,
+            coefficients);
+
+    // We can't defer if there is no VRAM copy (since we need to update the hash), or if its
+    // texture could not be created.
+    if (!resolved_data.copy_to_vram || !defer_write || !entry)
+    {
+      // Immediately flush it.
+      WriteEFBCopyToRAM(dst, resolved_data.bytes_per_row / sizeof(u32), resolved_data.num_blocks_y,
+                        resolved_data.source_data.dest_stride, std::move(staging_texture));
+    }
+    else
+    {
+      // Defer the flush until later.
+      WriteCompletedEFBCopies();
+      entry->pending_efb_copy = std::move(staging_texture);
+      entry->pending_efb_copy_width = resolved_data.bytes_per_row / sizeof(u32);
+      entry->pending_efb_copy_height = resolved_data.num_blocks_y;
+      entry->pending_efb_copy_past_sync = false;
+      m_pending_efb_copies.push_back(entry);
+      m_efb_copy_stats.copies++;
+      m_efb_copy_stats.bytes += resolved_data.num_blocks_y * resolved_data.source_data.dest_stride;
+    }
+  }
+}
+
+void TextureCacheBase::FinalizeFramebufferCopy(RcTcacheEntry& entry,
+                                               const FramebufferCopyResolvedData& resolved_data)
+{
+  const u32 covered_range = resolved_data.num_blocks_y * resolved_data.source_data.dest_stride;
+
+  // Invalidate all textures, if they are either fully overwritten by our efb copy, or if they
+  // have a different stride than our efb copy. Partly overwritten textures with the same stride
+  // as our efb copy are marked to check them for partial texture updates.
+  // TODO: The logic to detect overlapping strided efb copies is not 100% accurate.
+  bool strided_efb_copy = resolved_data.source_data.dest_stride != resolved_data.bytes_per_row;
+  auto iter = FindOverlappingTextures(resolved_data.source_data.dest_address, covered_range);
+  while (iter.first != iter.second)
+  {
+    RcTcacheEntry& overlapping_entry = iter.first->second;
+
+    if (overlapping_entry->addr == resolved_data.source_data.dest_address &&
+        overlapping_entry->is_xfb_copy)
+    {
+      for (auto& reference : overlapping_entry->references)
+      {
+        reference->reference_changed = true;
+      }
+    }
+
+    if (overlapping_entry->OverlapsMemoryRange(resolved_data.source_data.dest_address,
+                                               covered_range))
+    {
+      u32 overlap_range = std::min(overlapping_entry->addr + overlapping_entry->size_in_bytes,
+                                   resolved_data.source_data.dest_address + covered_range) -
+                          std::max(overlapping_entry->addr, resolved_data.source_data.dest_address);
+      if (!resolved_data.copy_to_vram ||
+          overlapping_entry->memory_stride != resolved_data.source_data.dest_stride ||
+          (!strided_efb_copy && overlapping_entry->size_in_bytes == overlap_range) ||
+          (strided_efb_copy && overlapping_entry->size_in_bytes == overlap_range &&
+           overlapping_entry->addr == resolved_data.source_data.dest_address))
+      {
+        // Pending EFB copies which are completely covered by this new copy can simply be tossed,
+        // instead of having to flush them later on, since this copy will write over everything.
+        iter.first = InvalidateTexture(iter.first, true);
+        continue;
+      }
+
+      // We don't want to change the may_have_overlapping_textures flag on XFB container entries
+      // because otherwise they can't be re-used/updated, leaking textures for several frames.
+      if (!overlapping_entry->is_xfb_container)
+        overlapping_entry->may_have_overlapping_textures = true;
+
+      // There are cases (Rogue Squadron 2 / Texas Holdem on Wiiware) where
+      // for xfb copies the textures overlap which causes the hash of the first copy
+      // to be different (from when it was originally created).  This has no implications
+      // for XFB2Tex because the underlying memory doesn't change (dummy values) but
+      // can affect XFB2Ram when we compare the texture cache copy hash with the
+      // newly computed hash
+      // By calculating the hash when we receive overlapping xfbs, we are able
+      // to mitigate this
+      if (overlapping_entry->is_xfb_copy && resolved_data.copy_to_ram)
+      {
+        overlapping_entry->hash = overlapping_entry->CalculateHash();
+      }
+
+      // Do not load textures by hash, if they were at least partly overwritten by an efb copy.
+      // In this case, comparing the hash is not enough to check, if two textures are identical.
+      if (overlapping_entry->textures_by_hash_iter != m_textures_by_hash.end())
+      {
+        m_textures_by_hash.erase(overlapping_entry->textures_by_hash_iter);
+        overlapping_entry->textures_by_hash_iter = m_textures_by_hash.end();
+      }
+    }
+    ++iter.first;
+  }
+
+  if (OpcodeDecoder::g_record_fifo_data)
+  {
+    // Mark the memory behind this efb copy as dynamically generated for the Fifo log
+    u32 address = resolved_data.source_data.dest_address;
+    for (u32 i = 0; i < resolved_data.num_blocks_y; i++)
+    {
+      Core::System::GetInstance().GetFifoRecorder().UseMemory(address, resolved_data.bytes_per_row,
+                                                              MemoryUpdate::Type::TextureMap, true);
+      address += resolved_data.source_data.dest_stride;
+    }
+  }
+
+  // Even if the copy is deferred, still compute the hash. This way if the copy is used as a
+  // texture in a subsequent draw before it is flushed, it will have the same hash.
+  if (entry)
+  {
+    const u64 hash = entry->CalculateHash();
+    entry->SetHashes(hash, hash);
+
+    m_textures_by_address.emplace(resolved_data.source_data.dest_address, entry);
+  }
 }

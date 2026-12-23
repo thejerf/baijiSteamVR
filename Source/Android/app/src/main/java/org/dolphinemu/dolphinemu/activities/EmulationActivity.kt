@@ -2,14 +2,18 @@
 
 package org.dolphinemu.dolphinemu.activities
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.DialogInterface
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.util.SparseIntArray
 import android.view.KeyEvent
 import android.view.MenuItem
@@ -17,20 +21,27 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.MarginLayoutParams
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.PopupMenu
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.slider.Slider
+import org.dolphinemu.dolphinemu.BuildConfig
 import org.dolphinemu.dolphinemu.NativeLibrary
 import org.dolphinemu.dolphinemu.R
 import org.dolphinemu.dolphinemu.databinding.ActivityEmulationBinding
@@ -43,6 +54,7 @@ import org.dolphinemu.dolphinemu.features.infinitybase.ui.FigureSlotAdapter
 import org.dolphinemu.dolphinemu.features.input.model.ControllerInterface
 import org.dolphinemu.dolphinemu.features.input.model.DolphinSensorEventListener
 import org.dolphinemu.dolphinemu.features.settings.model.BooleanSetting
+import org.dolphinemu.dolphinemu.utils.ContentHandler
 import org.dolphinemu.dolphinemu.features.settings.model.IntSetting
 import org.dolphinemu.dolphinemu.features.settings.model.QuestVrSettings
 import org.dolphinemu.dolphinemu.features.settings.model.Settings
@@ -64,6 +76,7 @@ import org.dolphinemu.dolphinemu.ui.main.ThemeProvider
 import org.dolphinemu.dolphinemu.utils.AfterDirectoryInitializationRunner
 import org.dolphinemu.dolphinemu.utils.DirectoryInitialization
 import org.dolphinemu.dolphinemu.utils.FileBrowserHelper
+import org.dolphinemu.dolphinemu.utils.Log
 import org.dolphinemu.dolphinemu.utils.RateLimiter
 import org.dolphinemu.dolphinemu.utils.ThemeHelper
 import kotlin.math.roundToInt
@@ -93,6 +106,9 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
 
     private lateinit var binding: ActivityEmulationBinding
 
+    // The VR menu's text entry (see showVRMenuKeyboard), created on first use.
+    private var vrMenuTextField: EditText? = null
+
     private val refreshInputOverlayRateLimiter = RateLimiter(Handler(Looper.getMainLooper()), 100) {
         emulationFragment?.refreshInputOverlay()
     }
@@ -106,17 +122,21 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
     }
 
     val requestSkylanderFile = registerForActivityResult(
-        ActivityResultContracts.GetContent()
+        ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
             val slot = SkylanderConfig.loadSkylander(
                 skylanderSlots[skylanderSlot].portalSlot,
                 uri.toString()
-            )!!
-            clearSkylander(skylanderSlot)
-            skylanderSlots[skylanderSlot].portalSlot = slot.first!!
-            skylanderSlots[skylanderSlot].label = slot.second!!
-            skylandersBinding.figureManager.adapter!!.notifyItemChanged(skylanderSlot)
+            )
+            if (slot != null && slot.first != null && slot.second != null) {
+                clearSkylander(skylanderSlot)
+                skylanderSlots[skylanderSlot].portalSlot = slot.first!!
+                skylanderSlots[skylanderSlot].label = slot.second!!
+                skylandersBinding.figureManager.adapter?.notifyItemChanged(skylanderSlot)
+            } else {
+                Toast.makeText(this, R.string.skylander_load_failed, Toast.LENGTH_SHORT).show()
+            }
             skylanderSlot = -1
             skylanderData = Skylander.BLANK_SKYLANDER
         }
@@ -133,10 +153,12 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
                     uri.toString(),
                     skylanderSlots[skylanderSlot].portalSlot
                 )
-                clearSkylander(skylanderSlot)
-                skylanderSlots[skylanderSlot].portalSlot = slot.first
-                skylanderSlots[skylanderSlot].label = slot.second
-                skylandersBinding.figureManager.adapter?.notifyItemChanged(skylanderSlot)
+                if (slot.first != -1) {
+                    clearSkylander(skylanderSlot)
+                    skylanderSlots[skylanderSlot].portalSlot = slot.first
+                    skylanderSlots[skylanderSlot].label = slot.second
+                    skylandersBinding.figureManager.adapter?.notifyItemChanged(skylanderSlot)
+                }
                 skylanderSlot = -1
                 skylanderData = Skylander.BLANK_SKYLANDER
             }
@@ -144,7 +166,7 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
     }
 
     val requestInfinityFigureFile = registerForActivityResult(
-        ActivityResultContracts.GetContent()
+        ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
             val label = InfinityConfig.loadFigure(infinityPosition, uri.toString())
@@ -183,10 +205,63 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
         }
     }
 
+    // Debug builds only: save/load a state over adb, for repeatable performance A/B runs at one
+    // spot without the in-game menu (which is not visible inside the headset). The slot is the
+    // file number: "--ei slot 1" is <GameID>.s01 (the Android menu's "Slot 2").
+    //   adb shell am broadcast -a org.dolphinemu.dolphinemu.SAVESTATE --es action save --ei slot 1
+    //   adb shell am broadcast -a org.dolphinemu.dolphinemu.SAVESTATE --es action load --ei slot 1
+    //   adb shell am broadcast -a org.dolphinemu.dolphinemu.SAVESTATE --es action save --es path /sdcard/x.sav
+    //
+    // Also drives the in-game VR menu, which otherwise needs the headset on:
+    //   adb shell am broadcast -a org.dolphinemu.dolphinemu.VRMENU --es action toggle
+    //   adb shell am broadcast -a org.dolphinemu.dolphinemu.VRMENU --ef u 0.5 --ef v 0.1 --ez click true
+    // (action: open, close or toggle; u/v: panel position from the top left, 0..1).
+    private val savestateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!NativeLibrary.IsRunning())
+                return
+            if (intent.action == ACTION_VRMENU) {
+                val action = when (intent.getStringExtra("action")) {
+                    "close" -> 0
+                    "open" -> 1
+                    "toggle" -> 2
+                    else -> -1
+                }
+                NativeLibrary.DebugVRMenu(
+                    action,
+                    intent.getFloatExtra("u", -1f),
+                    intent.getFloatExtra("v", -1f),
+                    intent.getBooleanExtra("click", false)
+                )
+                return
+            }
+            val path = intent.getStringExtra("path")
+            val slot = intent.getIntExtra("slot", 1).coerceIn(0, 99)
+            when (intent.getStringExtra("action")) {
+                "save" -> if (path != null) NativeLibrary.SaveStateAs(path) else NativeLibrary.SaveState(slot)
+                "load" -> if (path != null) NativeLibrary.LoadStateAs(path) else NativeLibrary.LoadState(slot)
+            }
+        }
+    }
+    private var savestateReceiverRegistered = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         ThemeHelper.setTheme(this)
 
         super.onCreate(savedInstanceState)
+
+        if (BuildConfig.DEBUG) {
+            // Exported so adb shell can send it; the DUMP permission keeps other apps out.
+            ContextCompat.registerReceiver(
+                this,
+                savestateReceiver,
+                IntentFilter(ACTION_SAVESTATE).apply { addAction(ACTION_VRMENU) },
+                "android.permission.DUMP",
+                null,
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            savestateReceiverRegistered = true
+        }
 
         MainPresenter.skipRescanningLibrary()
 
@@ -345,6 +420,11 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
     }
 
     override fun onDestroy() {
+        if (savestateReceiverRegistered) {
+            unregisterReceiver(savestateReceiver)
+            savestateReceiverRegistered = false
+        }
+
         if (!isChangingConfigurations) {
             stopEmulationForActivityFinish()
         }
@@ -378,6 +458,48 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
             return true
         }
         return super.onKeyLongPress(keyCode, event)
+    }
+
+    /**
+     * Text entry for the in-game VR menu. A focused text field asks for the keyboard, which Quest
+     * shows as its keyboard overlay over the immersive session (manifest feature
+     * oculus.software.overlay_keyboard). The field itself is invisible; the VR menu shows the text,
+     * which goes back to native code after each edit. Enter closes the keyboard.
+     */
+    fun showVRMenuKeyboard(text: String) {
+        runOnUiThread {
+            val field = vrMenuTextField ?: createVRMenuTextField().also { vrMenuTextField = it }
+            field.setText(text)
+            field.setSelection(field.length())
+            field.requestFocus()
+            // After the layout pass that attaches a new field.
+            field.post {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                if (!imm.showSoftInput(field, 0))
+                    Log.warning("[EmulationActivity] The VR menu keyboard could not be shown")
+            }
+        }
+    }
+
+    private fun createVRMenuTextField(): EditText {
+        val field = EditText(this).apply {
+            alpha = 0f
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            doAfterTextChanged { NativeLibrary.SetVRMenuText(it?.toString() ?: "", false) }
+            setOnEditorActionListener { view, actionId, _ ->
+                if (actionId != EditorInfo.IME_ACTION_DONE)
+                    return@setOnEditorActionListener false
+                NativeLibrary.SetVRMenuText(view.text.toString(), true)
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.hideSoftInputFromWindow(view.windowToken, 0)
+                view.clearFocus()
+                true
+            }
+        }
+        binding.root.addView(field, FrameLayout.LayoutParams(1, 1))
+        return field
     }
 
     private fun enableFullscreenImmersive() {
@@ -543,6 +665,7 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
             MENU_ACTION_INFINITY_BASE -> showInfinityBaseSettings()
             MENU_ACTION_RECENTER_OPENXR -> NativeLibrary.RequestOpenXRRecenter()
             MENU_ACTION_EXIT -> emulationFragment!!.stopEmulation()
+            MENU_ACTION_RESET -> emulationFragment!!.resetEmulation()
         }
     }
 
@@ -567,7 +690,9 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
 
     // Gets button presses
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (!menuVisible) {
+        // Keys of the VR menu's keyboard (some keyboards send Backspace/Enter as key events) go to
+        // its text field, not to the game.
+        if (!menuVisible && vrMenuTextField?.hasFocus() != true) {
             if (ControllerInterface.dispatchKeyEvent(event)) {
                 return true
             }
@@ -1054,6 +1179,8 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
         private val buttonsActionsMap = SparseIntArray()
 
         const val EXTRA_SELECTED_GAMES = "SelectedGames"
+        private const val ACTION_SAVESTATE = "org.dolphinemu.dolphinemu.SAVESTATE"
+        private const val ACTION_VRMENU = "org.dolphinemu.dolphinemu.VRMENU"
         const val EXTRA_RIIVOLUTION = "Riivolution"
         const val EXTRA_SYSTEM_MENU = "SystemMenu"
         const val EXTRA_USER_PAUSED_EMULATION = "sUserPausedEmulation"
@@ -1103,6 +1230,8 @@ class EmulationActivity : AppCompatActivity(), ThemeProvider {
         const val MENU_ACTION_INFINITY_BASE = 37
         const val MENU_ACTION_LATCHING_CONTROLS = 38
         const val MENU_ACTION_RECENTER_OPENXR = 39
+        // DolphinXR: upstream uses 39 for RESET, which XR already uses for RECENTER_OPENXR.
+        const val MENU_ACTION_RESET = 40
 
         init {
             buttonsActionsMap.apply {

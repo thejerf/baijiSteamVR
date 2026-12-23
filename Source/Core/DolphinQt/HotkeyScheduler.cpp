@@ -38,7 +38,6 @@
 #include "DolphinQt/Settings.h"
 
 #include "InputCommon/ControlReference/ControlReference.h"
-#include "VideoCommon/CullingCodeFinder.h"
 #include "InputCommon/ControllerInterface/ControllerInterface.h"
 
 #include "VideoCommon/OnScreenDisplay.h"
@@ -46,6 +45,8 @@
 #include "VideoCommon/TextureElementManager.h"
 #include "VideoCommon/VideoConfig.h"
 #ifdef ENABLE_VR
+#include "Core/AgentServer/AgentServer.h"
+#include "VideoCommon/VR/DrawPick.h"
 #include "VideoCommon/VR/OpenXRManager.h"
 #endif
 
@@ -353,7 +354,7 @@ void HotkeyScheduler::Run()
         OSD::AddMessage(std::string("Volume: ") +
                         (Config::Get(Config::MAIN_AUDIO_MUTED) ?
                              "Muted" :
-                             std::to_string(Config::Get(Config::MAIN_AUDIO_VOLUME)) + "%"));
+                             fmt::format("{}%", Config::Get(Config::MAIN_AUDIO_VOLUME))));
       };
 
       // Volume
@@ -406,8 +407,14 @@ void HotkeyScheduler::Run()
         }
       }
 
-      if (IsHotkey(HK_TOGGLE_CROP))
-        Config::SetCurrent(Config::GFX_CROP, !Config::Get(Config::GFX_CROP));
+      if (IsHotkey(HK_TOGGLE_CROP_TO_ASPECT_RATIO))
+      {
+        Config::SetCurrent(Config::GFX_CROP_TO_ASPECT_RATIO,
+                           !Config::Get(Config::GFX_CROP_TO_ASPECT_RATIO));
+      }
+
+      if (IsHotkey(HK_TOGGLE_CROP_CUSTOM))
+        Config::SetCurrent(Config::GFX_CROP_CUSTOM, !Config::Get(Config::GFX_CROP_CUSTOM));
 
       if (IsHotkey(HK_TOGGLE_AR))
       {
@@ -666,6 +673,13 @@ void HotkeyScheduler::Run()
       if (IsHotkey(HK_VR_TOGGLE_CONTROLLER_ANCHOR))
         ToggleVRSetting(Config::GFX_VR_ENABLE_CONTROLLER_ANCHOR, "Controller Anchor");
 
+#ifdef ENABLE_VR
+      if (IsHotkey(HK_VR_ISSUE_REPORT))
+        emit IssueReportHotkey();
+      if (IsHotkey(HK_VR_RECORD_ISSUE))
+        emit RecordIssueHotkey();
+#endif
+
       // VR Shader Hunting
       auto& shader_hunter = ShaderHunter::GetInstance();
       static ShaderHunter::HandlingType shader_hotkey_handling = ShaderHunter::HandlingType::Skip;
@@ -691,6 +705,8 @@ void HotkeyScheduler::Run()
           return "Screen";
         case ShaderHunter::HandlingType::ScreenPane:
           return "Screen Pane";
+        case ShaderHunter::HandlingType::Scene:
+          return "Scene";
         case ShaderHunter::HandlingType::HeadLocked:
           return "Head Locked";
         case ShaderHunter::HandlingType::Fullscreen:
@@ -865,6 +881,15 @@ void HotkeyScheduler::Run()
         }
       }
 
+#ifdef ENABLE_VR
+      // The next left click in the game window picks the draw under it for the hunter that is on.
+      if (IsHotkey(HK_VR_HUNT_PICK))
+      {
+        VR::DrawPick::ArmClick(VR::DrawPick::Target::Auto);
+        OSD::AddMessage("Pick: click the object in the game window");
+      }
+#endif
+
       // VR Texture Hunting
       auto& texture_hunter = TextureElementManager::GetInstance();
       static TextureElementManager::HandlingType texture_hotkey_handling =
@@ -959,15 +984,19 @@ void HotkeyScheduler::Run()
       }
 
       const bool throttle_hotkey_active = IsHotkey(HK_TOGGLE_THROTTLE, true);
-      const bool finder_forces_turbo =
-          CullingCodeFinder::GetInstance().IsTurboRuntimeOverrideActive();
-      const bool finder_forces_audio_mute =
-          CullingCodeFinder::GetInstance().IsAudioMuteRuntimeOverrideActive();
+#ifdef ENABLE_VR
+      // The agent server's experiments run unthrottled and muted (set_speed).
+      const bool agent_forces_turbo = AgentServer::IsTurboOverrideActive();
+      const bool agent_forces_audio_mute = AgentServer::IsMuteOverrideActive();
+#else
+      constexpr bool agent_forces_turbo = false;
+      constexpr bool agent_forces_audio_mute = false;
+#endif
       const bool wants_temp_audio_mute =
-          finder_forces_audio_mute ||
+          agent_forces_audio_mute ||
           (throttle_hotkey_active && Config::Get(Config::MAIN_AUDIO_MUTE_ON_DISABLED_SPEED_LIMIT));
 
-      Core::SetIsThrottlerTempDisabled(throttle_hotkey_active || finder_forces_turbo);
+      Core::SetIsThrottlerTempDisabled(throttle_hotkey_active || agent_forces_turbo);
 
       if (wants_temp_audio_mute && !Config::Get(Config::MAIN_AUDIO_MUTED))
       {
@@ -1034,15 +1063,15 @@ void HotkeyScheduler::Run()
         emit DecrementSelectedStateSlotHotkey();
 
       // Stereoscopy
-      if (IsHotkey(HK_TOGGLE_STEREO_SBS))
+      if (IsHotkey(HK_TOGGLE_STEREO_SIDE_BY_SIDE))
       {
-        if (Config::Get(Config::GFX_STEREO_MODE) != StereoMode::SBS)
+        if (Config::Get(Config::GFX_STEREO_MODE) != StereoMode::SideBySide)
         {
           // Disable post-processing shader, as stereoscopy itself is currently a shader
           if (Config::Get(Config::GFX_ENHANCE_POST_SHADER) == DUBOIS_ALGORITHM_SHADER)
             Config::SetCurrent(Config::GFX_ENHANCE_POST_SHADER, "");
 
-          Config::SetCurrent(Config::GFX_STEREO_MODE, StereoMode::SBS);
+          Config::SetCurrent(Config::GFX_STEREO_MODE, StereoMode::SideBySide);
         }
         else
         {
@@ -1050,15 +1079,15 @@ void HotkeyScheduler::Run()
         }
       }
 
-      if (IsHotkey(HK_TOGGLE_STEREO_TAB))
+      if (IsHotkey(HK_TOGGLE_STEREO_TOP_AND_BOTTOM))
       {
-        if (Config::Get(Config::GFX_STEREO_MODE) != StereoMode::TAB)
+        if (Config::Get(Config::GFX_STEREO_MODE) != StereoMode::TopAndBottom)
         {
           // Disable post-processing shader, as stereoscopy itself is currently a shader
           if (Config::Get(Config::GFX_ENHANCE_POST_SHADER) == DUBOIS_ALGORITHM_SHADER)
             Config::SetCurrent(Config::GFX_ENHANCE_POST_SHADER, "");
 
-          Config::SetCurrent(Config::GFX_STEREO_MODE, StereoMode::TAB);
+          Config::SetCurrent(Config::GFX_STEREO_MODE, StereoMode::TopAndBottom);
         }
         else
         {

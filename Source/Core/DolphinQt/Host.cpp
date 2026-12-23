@@ -37,7 +37,6 @@
 #include "UICommon/DiscordPresence.h"
 
 #include "VideoCommon/AbstractGfx.h"
-#include "VideoCommon/CullingCodeFinder.h"
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/Present.h"
 #include "VideoCommon/VideoConfig.h"
@@ -54,12 +53,7 @@ Host::Host()
           });
 #endif
 
-  State::SetOnAfterLoadCallback([] {
-    auto& finder = CullingCodeFinder::GetInstance();
-    finder.NotifySavestateLoaded();
-    finder.AdvanceScan(Core::System::GetInstance());
-    Host_UpdateDisasmDialog();
-  });
+  State::SetOnAfterLoadCallback([] { Host_UpdateDisasmDialog(); });
 }
 
 Host::~Host()
@@ -104,7 +98,7 @@ void Host::SetMainWindowHandle(void* handle)
   m_main_window_handle = handle;
 }
 
-static void RunWithGPUThreadInactive(std::function<void()> f)
+static void RunWithGPUThreadInactive(const std::function<void()>& f)
 {
   // Potentially any thread which shows panic alerts can be blocked on this returning.
   // This means that, in order to avoid deadlocks, we need to be careful with how we

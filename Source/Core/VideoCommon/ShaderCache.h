@@ -58,6 +58,11 @@ public:
 
   // Reloads/recreates all shaders and pipelines.
   void Reload();
+  // Switches to a new host config and reloads. Compiles queued with the old host config finish
+  // first: run after the switch, they would generate shaders for the new config, link them with
+  // shaders of the old one (D3D12 rejects those pipelines) and append them to the old config's
+  // disk caches, where the next reload of that config would load them.
+  void Reload(const ShaderHostConfig& host_config);
 
   // Retrieves all pending shaders/pipelines from the async compiler.
   void RetrieveAsyncShaders();
@@ -67,6 +72,9 @@ public:
   const AbstractPipeline* GetUberPipelineForUid(const GXUberPipelineUid& uid);
   const AbstractPipeline* GetCoveragePipelineForUid(const GXPipelineUid& uid);
   const AbstractPipeline* GetCoverageUberPipelineForUid(const GXUberPipelineUid& uid);
+  // The draw-ID pass of VR::AgentCapture: the uber pipeline that writes the draw's index in
+  // place of its colour, without blending (the colour write masks stay) and with its depth state.
+  const AbstractPipeline* GetDrawIdUberPipelineForUid(const GXUberPipelineUid& uid);
 
   // Accesses ShaderGen shader caches asynchronously.
   // The optional will be empty if this pipeline is now background compiling.
@@ -155,8 +163,8 @@ private:
                       const AbstractShader* geometry_shader, const AbstractShader* pixel_shader,
                       const RasterizationState& rasterization_state, const DepthState& depth_state,
                       const BlendingState& blending_state,
-                      VRPassthroughCoverageShaderMode vr_coverage_mode,
-                      AbstractPipelineUsage usage);
+                      VRPassthroughCoverageShaderMode vr_coverage_mode, AbstractPipelineUsage usage,
+                      VRCoverageGlow vr_coverage_glow = VRCoverageGlow::None);
   std::optional<AbstractPipelineConfig> GetGXPipelineConfig(const GXPipelineUid& uid);
   std::optional<AbstractPipelineConfig> GetGXPipelineConfig(const GXUberPipelineUid& uid);
   const AbstractPipeline* InsertGXPipeline(const GXPipelineUid& config,

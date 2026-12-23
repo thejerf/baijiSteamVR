@@ -31,6 +31,28 @@
   this completion wait even when timeline semaphores are enabled. It trades some
   CPU/GPU overlap for correct image delivery. `PresentBackbuffer` already advances
   frame resources; the stereo submit must not advance them again.
+- DolphinXR v0.6.5 merge (2026-12): StereoScreen publishes through upstream's shared flat-panel
+  code (`SubmitFlatQuadFrame`, two entries in `PublishedXRFrame::quads`), and must call
+  `NoteFlatImagesRendered()` once both eyes are drawn or nothing is published after a swapchain
+  recreation. `RecreateEyeSwapchains` waits for a pending StereoScreen pair first. Use
+  `VideoConfig::VRPanelMode()` where upstream tests `vr_flat_screen` but the check also applies
+  to StereoScreen. The panel anchor is only captured on the video thread
+  (`RefreshFlatScreenAnchor`, called from `LocateViews`), because `GetFlatScreenPose` also runs
+  on the Vulkan submit worker. OpenXR actions are polled on upstream's input thread.
+- Window system: Baiji uses native Wayland when `WAYLAND_DISPLAY` is set (KDE desktop mode) and
+  X11 otherwise; the choice is made in `DolphinQt/Main.cpp`, and `QT_QPA_PLATFORM` overrides it.
+  Game mode stays on X11: gamescope sets no `WAYLAND_DISPLAY`, and its `gamescope-0` display has
+  no `wl_subcompositor`, which the embedded game view needs (checked 2026-12-22). A Wayland
+  surface has no size of its own, so `RenderWidget` passes it on through
+  `Presenter::SetHostSurfaceSize`. The XInput2 keyboard/mouse device exists only on X11; evdev
+  covers Wayland. `compile-cross-sdk.sh` stages both Qt platform plugins.
+- `VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING=1` is set at startup (GUI and `baiji-nogui`): Turnip
+  leaves thread-exit cleanup behind, so letting the loader unload it when a Flat game stops crashes
+  the next exiting thread. Keeping only Baiji's own libvulkan handle open does not prevent it.
+- The Frame controller profile (`/interaction_profiles/valve/frame_controller_valve`) must be
+  suggested once: a second suggestion replaces the first. Baiji's block is kept and upstream's
+  removed; the Frame's X/Y/bumper/View also feed upstream's `button_4`/`button_3`/
+  `shoulder_button`/left `menu_button` for the in-headset VR menu and VR game patches.
 - `m_video_handoff_mutex` excludes `xrEndFrame` from the video's blit/completion/
   release/publish transaction. The previous atomic flag had a check-to-submit race.
   Keep the handoff -> publish/graphics-queue lock order; never take the handoff

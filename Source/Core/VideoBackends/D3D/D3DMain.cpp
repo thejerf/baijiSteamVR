@@ -32,6 +32,7 @@
 
 #ifdef ENABLE_VR
 #include "VideoCommon/VR/OpenXRManager.h"
+#include "VideoCommon/VR/VRStartFailure.h"
 #endif
 
 namespace DX11
@@ -162,10 +163,12 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
                g_ActiveConfig.vr_flat_screen ? "YES" : "NO");
   if (g_ActiveConfig.VRSessionActive())
   {
+    VR::BeginVRStart();
     auto openxr = std::make_unique<DX11::D3DOpenXR>();
     if (!openxr->Initialize())
     {
       WARN_LOG_FMT(VIDEO, "OpenXR initialization failed; continuing without VR.");
+      VR::ReportVRStartFailure();
     }
     else
     {
@@ -178,6 +181,12 @@ bool VideoBackend::Initialize(const WindowSystemInfo& wsi)
   if (wsi.render_surface && !(swap_chain = SwapChain::Create(wsi)))
   {
     PanicAlertFmtT("Failed to create D3D swap chain");
+#ifdef ENABLE_VR
+    // As in Shutdown(): the OpenXR objects go before the device. A leftover XrInstance would also
+    // make the next VR start fail, as the loader allows one per process.
+    DX11::g_openxr_d3d.reset();
+    VR::g_openxr.reset();
+#endif
     ShutdownShared();
     D3D::Destroy();
     return false;

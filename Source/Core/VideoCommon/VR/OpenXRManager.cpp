@@ -30,6 +30,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -44,18 +45,29 @@
 #endif
 #include <string_view>
 
+#include <fmt/format.h>
+
 #include "Common/Config/Config.h"
 #include "Common/Logging/Log.h"
+#include "Common/ScopeGuard.h"
 #include "Common/StringUtil.h"
+#include "Common/Swap.h"
 #include "Common/Thread.h"
 #include "Common/Timer.h"
 #include "Common/VR/OpenXRInputState.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Core.h"
+#include "Core/HW/Memmap.h"
 #include "Core/Host.h"
 #include "Core/System.h"
+#include "VideoCommon/CommandProcessor.h"
+#include "VideoCommon/Fifo.h"
+#include "VideoCommon/GPUFifoDiagnostics.h"
 #include "VideoCommon/OnScreenDisplay.h"
+#include "VideoCommon/VR/CameraAnchorSource.h"
+#include "VideoCommon/VR/CameraPitch.h"
+#include "VideoCommon/VR/VRStartFailure.h"
 #include "VideoCommon/VideoConfig.h"
 
 namespace VR
@@ -286,6 +298,21 @@ static float QuaternionYawDegrees(const XrQuaternionf& q)
   return yaw * 180.f / 3.14159265358979323846f;
 }
 
+static XrVector3f RotateVector(const XrQuaternionf& q, const XrVector3f& v)
+{
+  // v + 2w(u x v) + 2u x (u x v), u = (x, y, z).
+  const float tx = 2.0f * (q.y * v.z - q.z * v.y);
+  const float ty = 2.0f * (q.z * v.x - q.x * v.z);
+  const float tz = 2.0f * (q.x * v.y - q.y * v.x);
+  return {v.x + q.w * tx + (q.y * tz - q.z * ty), v.y + q.w * ty + (q.z * tx - q.x * tz),
+          v.z + q.w * tz + (q.x * ty - q.y * tx)};
+}
+
+static bool IsZeroQuaternion(const XrQuaternionf& q)
+{
+  return q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && q.w == 0.0f;
+}
+
 static void CopyOpenXRName(char* dst, size_t dst_size, std::string_view src)
 {
   std::memset(dst, 0, dst_size);
@@ -335,15 +362,11 @@ std::vector<const char*> OpenXRManager::GetAvailableControllerExtensions()
     return {};
 #endif
 
-  // The Frame controller extension is newer than the pinned OpenXR headers in some
-  // build environments, so keep its published extension name as a string literal.
-  static constexpr const char* FRAME_CONTROLLER_EXTENSION =
-      "XR_VALVE_frame_controller_interaction";
   static const std::array<const char*, 4> s_optional = {
       XR_FB_TOUCH_CONTROLLER_PRO_EXTENSION_NAME,
       XR_META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME,
       XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME,
-      FRAME_CONTROLLER_EXTENSION,
+      "XR_VALVE_frame_controller_interaction",
   };
 
   uint32_t ext_count = 0;
@@ -488,7 +511,10 @@ bool OpenXRManager::CreateInstance(const std::vector<const char*>& extra_extensi
 {
 #if defined(ANDROID)
   if (!EnsureAndroidOpenXRLoaderInitialized())
+  {
+    SetVRStartFailure("the OpenXR loader did not start");
     return false;
+  }
 #endif
 
   // Log available API layers.
@@ -501,7 +527,19 @@ bool OpenXRManager::CreateInstance(const std::vector<const char*>& extra_extensi
 
   // Enumerate and verify extensions.
   uint32_t ext_count = 0;
-  xrEnumerateInstanceExtensionProperties(nullptr, 0, &ext_count, nullptr);
+  const XrResult ext_result =
+      xrEnumerateInstanceExtensionProperties(nullptr, 0, &ext_count, nullptr);
+  if (XR_FAILED(ext_result))
+  {
+    // The loader found no active runtime, or could not load it.
+    ERROR_LOG_FMT(OPENXR, "OpenXR: No runtime: xrEnumerateInstanceExtensionProperties failed ({}).",
+                  static_cast<int>(ext_result));
+    SetVRStartFailure(
+        fmt::format("no OpenXR runtime was found (error {})", static_cast<int>(ext_result)),
+        "Install your headset's OpenXR runtime (SteamVR, Meta Horizon Link...) "
+        "and make it the active one");
+    return false;
+  }
   std::vector<XrExtensionProperties> exts(ext_count, {XR_TYPE_EXTENSION_PROPERTIES});
   xrEnumerateInstanceExtensionProperties(nullptr, ext_count, &ext_count, exts.data());
   for (const auto& ext : exts)
@@ -518,21 +556,19 @@ bool OpenXRManager::CreateInstance(const std::vector<const char*>& extra_extensi
     if (!runtime_has(required))
     {
       ERROR_LOG_FMT(OPENXR, "OpenXR: Required extension '{}' not available.", required);
+      SetMissingExtensionFailure(required);
       return false;
     }
   }
 
   // XR_FB_passthrough: Windows (Meta Horizon Link exposes it when passthrough over Link
-  // is enabled) and Quest standalone. Vulkan-only — the dedicated coverage target that
-  // produces the projection layer's alpha is a Vulkan feature.
+  // is enabled) and Quest standalone, with every graphics binding. Stereo passthrough also
+  // needs the coverage target that produces the projection layer's alpha, a Vulkan feature
+  // (bSupportsVRPassthroughCoverage); the flat screen only composites the camera feed around
+  // its opaque panel, which works on any backend.
   std::vector<const char*> enabled_extensions(extra_extensions);
 #if defined(_WIN32) || defined(ANDROID)
-  const bool is_vulkan_binding =
-      std::find_if(extra_extensions.begin(), extra_extensions.end(), [](const char* extension) {
-        return std::string_view{extension} == "XR_KHR_vulkan_enable" ||
-               std::string_view{extension} == "XR_KHR_vulkan_enable2";
-      }) != extra_extensions.end();
-  if (is_vulkan_binding && runtime_has(XR_FB_PASSTHROUGH_EXTENSION_NAME))
+  if (runtime_has(XR_FB_PASSTHROUGH_EXTENSION_NAME))
     enabled_extensions.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
 #endif
 
@@ -609,6 +645,9 @@ bool OpenXRManager::CreateInstance(const std::vector<const char*>& extra_extensi
     ERROR_LOG_FMT(OPENXR,
                   "OpenXR: xrCreateInstance failed ({}).",
                   static_cast<int>(result));
+    SetVRStartFailure(
+        fmt::format("the OpenXR runtime did not start (error {})", static_cast<int>(result)),
+        "Check that your headset's software is running, then start the game again");
     return false;
   }
 
@@ -929,6 +968,19 @@ bool OpenXRManager::InitializeSystem()
     ERROR_LOG_FMT(OPENXR,
                   "OpenXR: xrGetSystem failed ({}). Is a headset connected?",
                   static_cast<int>(result));
+    const std::string runtime = m_runtime_name.empty() ? "the OpenXR runtime" : m_runtime_name;
+    if (result == XR_ERROR_FORM_FACTOR_UNAVAILABLE)
+    {
+      SetVRStartFailure(fmt::format("{} sees no headset", runtime),
+                        "Connect and turn on the headset, wait until its software shows it, then "
+                        "start the game again");
+    }
+    else
+    {
+      SetVRStartFailure(
+          fmt::format("{} found no headset (error {})", runtime, static_cast<int>(result)),
+          "Check that the headset is connected and on");
+    }
     return false;
   }
 
@@ -992,32 +1044,9 @@ bool OpenXRManager::EnumerateViewConfigurations()
   // Bake the user's resolution scale into the recommended sizes so every consumer
   // (swapchain creation, per-eye blit rects, GetEyeWidth/Height) stays consistent.
   // Read through Config::Get: this can run before g_ActiveConfig is populated.
-  const float resolution_scale = std::clamp(Config::Get(Config::GFX_VR_RESOLUTION_SCALE),
-                                            Config::GFX_VR_RESOLUTION_SCALE_MIN,
-                                            Config::GFX_VR_RESOLUTION_SCALE_MAX);
-
-  for (uint32_t i = 0; i < view_count; ++i)
-  {
-    auto& view = m_view_config_views[i];
-    const uint32_t recommended_w = view.recommendedImageRectWidth;
-    const uint32_t recommended_h = view.recommendedImageRectHeight;
-
-    if (std::abs(resolution_scale - 1.0f) > 0.001f)
-    {
-      // Round to a multiple of 4 and clamp to the runtime's limits.
-      const auto scale_dim = [resolution_scale](uint32_t dim, uint32_t max_dim) {
-        const auto scaled = static_cast<uint32_t>(std::lround(dim * resolution_scale / 4.0)) * 4;
-        return std::clamp<uint32_t>(scaled, 64, max_dim);
-      };
-      view.recommendedImageRectWidth = scale_dim(recommended_w, view.maxImageRectWidth);
-      view.recommendedImageRectHeight = scale_dim(recommended_h, view.maxImageRectHeight);
-    }
-
-    INFO_LOG_FMT(OPENXR, "OpenXR: Eye {} recommended {}x{} (max {}x{}), using {}x{} (scale {})", i,
-                 recommended_w, recommended_h, view.maxImageRectWidth, view.maxImageRectHeight,
-                 view.recommendedImageRectWidth, view.recommendedImageRectHeight,
-                 resolution_scale);
-  }
+  m_recommended_view_config_views = m_view_config_views;
+  m_failed_eye_resolution_scale = 0.0f;
+  ApplyEyeResolutionScale(Config::Get(Config::GFX_VR_RESOLUTION_SCALE));
 
   uint32_t blend_count = 0;
   xrEnumerateEnvironmentBlendModes(m_instance, m_system_id,
@@ -1036,6 +1065,8 @@ bool OpenXRManager::EnumerateViewConfigurations()
 
 void OpenXRManager::SetSession(XrSession session)
 {
+  // The input thread polls the previous session's actions.
+  StopInputThread();
   // Passthrough objects are children of the previous session; drop them before switching.
   DestroyFBPassthrough();
 
@@ -1059,7 +1090,189 @@ void OpenXRManager::SetSession(XrSession session)
   {
     WARN_LOG_FMT(OPENXR, "OpenXR: Controller input actions unavailable.");
     ResetInputActionsState();
+    return;
   }
+  StartInputThread();
+}
+
+void OpenXRManager::ApplyEyeResolutionScale(float scale)
+{
+  const float resolution_scale =
+      std::isfinite(scale) ? std::clamp(scale, Config::GFX_VR_RESOLUTION_SCALE_MIN,
+                                        Config::GFX_VR_RESOLUTION_SCALE_MAX) :
+                             1.0f;
+  m_eye_resolution_scale = resolution_scale;
+
+  for (size_t i = 0; i < m_view_config_views.size(); ++i)
+  {
+    auto& view = m_view_config_views[i];
+    view = m_recommended_view_config_views[i];
+    const uint32_t recommended_w = view.recommendedImageRectWidth;
+    const uint32_t recommended_h = view.recommendedImageRectHeight;
+
+    if (std::abs(resolution_scale - 1.0f) > 0.001f)
+    {
+      // Round to a multiple of 4 and clamp to the runtime's limits.
+      const auto scale_dim = [resolution_scale](uint32_t dim, uint32_t max_dim) {
+        const auto scaled = static_cast<uint32_t>(std::lround(dim * resolution_scale / 4.0)) * 4;
+        // std::clamp needs lo <= hi; a runtime maximum below 64 wins.
+        return std::clamp<uint32_t>(scaled, std::min<uint32_t>(64, max_dim), max_dim);
+      };
+      view.recommendedImageRectWidth = scale_dim(recommended_w, view.maxImageRectWidth);
+      view.recommendedImageRectHeight = scale_dim(recommended_h, view.maxImageRectHeight);
+    }
+
+    INFO_LOG_FMT(OPENXR, "OpenXR: Eye {} recommended {}x{} (max {}x{}), using {}x{} (scale {})", i,
+                 recommended_w, recommended_h, view.maxImageRectWidth, view.maxImageRectHeight,
+                 view.recommendedImageRectWidth, view.recommendedImageRectHeight,
+                 resolution_scale);
+  }
+}
+
+bool OpenXRManager::ChangeEyeResolutionScale(float scale)
+{
+  if (!m_swapchain)
+    return false;
+
+  // Android finalizes frames on the submit worker, which still references the eye images.
+  if (!m_swapchain->WaitForPendingFrameFinalization("eye resolution change"))
+    return false;
+
+  const float old_scale = m_eye_resolution_scale;
+  const std::array<XrViewConfigurationView, 2> old_views = m_view_config_views;
+  ApplyEyeResolutionScale(scale);
+  bool size_changed = false;
+  for (size_t i = 0; i < old_views.size(); ++i)
+  {
+    size_changed |= old_views[i].recommendedImageRectWidth !=
+                        m_view_config_views[i].recommendedImageRectWidth ||
+                    old_views[i].recommendedImageRectHeight !=
+                        m_view_config_views[i].recommendedImageRectHeight;
+  }
+  if (!size_changed)
+    return true;
+
+  const u64 start_us = Common::Timer::NowUs();
+  const bool paused = PauseFrameThread();
+  const u64 generation = m_swapchain_generation.load();
+  // Never swap swapchains under a running pacing thread.
+  const bool recreated = (paused || !IsFrameThreadActive()) &&
+                         m_swapchain->RecreateEyeSwapchains(generation);
+  if (recreated)
+  {
+    m_swapchain_generation.store(generation + 1);
+    m_failed_eye_resolution_scale = 0.0f;
+  }
+  else
+  {
+    m_view_config_views = old_views;
+    m_eye_resolution_scale = old_scale;
+    m_failed_eye_resolution_scale = scale;
+  }
+  if (paused)
+    ResumeFrameThread();
+
+  if (recreated)
+  {
+    INFO_LOG_FMT(OPENXR, "XRResize: eye swapchains {}x{} -> {}x{} (scale {:.2f} -> {:.2f}), "
+                         "generation {} -> {}, {} us",
+                 old_views[0].recommendedImageRectWidth, old_views[0].recommendedImageRectHeight,
+                 m_view_config_views[0].recommendedImageRectWidth,
+                 m_view_config_views[0].recommendedImageRectHeight, old_scale, scale, generation,
+                 generation + 1, Common::Timer::NowUs() - start_us);
+  }
+  else
+  {
+    ERROR_LOG_FMT(OPENXR, "XRResize: could not recreate the eye swapchains at scale {:.2f}; "
+                          "keeping {:.2f}",
+                  scale, old_scale);
+  }
+  return recreated;
+}
+
+bool OpenXRManager::UpdateSwapchainMode(bool flat_screen)
+{
+  if (!m_swapchain || flat_screen == m_swapchains_flat)
+    return true;
+
+  // Android finalizes frames on the submit worker, which still references the eye images.
+  if (!m_swapchain->WaitForPendingFrameFinalization("VR mode switch"))
+    return false;
+
+  // CreateSwapchainSet reads the new mode from the config: layered and foveated images are for
+  // VR stereo only, the flat panel uses one plain swapchain per eye.
+  const u64 start_us = Common::Timer::NowUs();
+  const bool paused = PauseFrameThread();
+  const u64 generation = m_swapchain_generation.load();
+  // Never swap swapchains under a running pacing thread.
+  const bool recreated =
+      (paused || !IsFrameThreadActive()) && m_swapchain->RecreateEyeSwapchains(generation);
+  if (recreated)
+  {
+    m_swapchain_generation.store(generation + 1);
+    m_swapchains_flat = flat_screen;
+  }
+  if (paused)
+    ResumeFrameThread();
+
+  if (!recreated)
+  {
+    if (!m_swapchain_mode_switch_failed)
+    {
+      ERROR_LOG_FMT(OPENXR, "OpenXR: could not recreate the eye swapchains for the {}; retrying.",
+                    flat_screen ? "flat screen" : "VR stereo");
+    }
+    m_swapchain_mode_switch_failed = true;
+    return false;
+  }
+
+  m_swapchain_mode_switch_failed = false;
+  // The panel appears in front of the head, as when a game starts on the flat screen.
+  if (flat_screen)
+    ResetFlatScreenAnchor();
+  INFO_LOG_FMT(OPENXR, "OpenXR: switched to the {}: eye swapchains generation {} -> {}, {} us",
+               flat_screen ? "flat screen" : "VR stereo", generation, generation + 1,
+               Common::Timer::NowUs() - start_us);
+  return true;
+}
+
+bool OpenXRManager::IsSwapchainGenerationRetired(u64 generation) const
+{
+  // Once a newer generation was submitted the pacing thread never re-submits older content.
+  // A few more frames cover compositors that still sample the last image of the old one.
+  constexpr u32 GRACE_END_FRAMES = 8;
+  std::lock_guard lock(m_generation_mutex);
+  return m_last_submitted_generation > generation &&
+         m_end_frames_with_generation >= GRACE_END_FRAMES;
+}
+
+bool OpenXRManager::PauseFrameThread()
+{
+  if (!IsFrameThreadActive())
+    return false;
+
+  std::unique_lock<std::mutex> lock(m_publish_mutex);
+  m_frame_thread_pause_requested.store(true, std::memory_order_release);
+  m_publish_cv.notify_all();
+  // The thread finishes its current frame first; a frame takes at most a few display periods.
+  const bool paused = m_publish_cv.wait_for(lock, std::chrono::milliseconds(250), [&] {
+    return m_frame_thread_paused || !m_frame_thread_running.load(std::memory_order_acquire);
+  });
+  if (!paused || !m_frame_thread_paused)
+  {
+    WARN_LOG_FMT(OPENXR, "OpenXR: pacing thread did not pause in time.");
+    m_frame_thread_pause_requested.store(false, std::memory_order_release);
+    m_publish_cv.notify_all();
+    return false;
+  }
+  return true;
+}
+
+void OpenXRManager::ResumeFrameThread()
+{
+  std::lock_guard<std::mutex> lock(m_publish_mutex);
+  m_frame_thread_pause_requested.store(false, std::memory_order_release);
+  m_publish_cv.notify_all();
 }
 
 void OpenXRManager::SetSwapchain(IOpenXRSwapchain* swapchain)
@@ -1078,6 +1291,11 @@ void OpenXRManager::SetSwapchain(IOpenXRSwapchain* swapchain)
   }
 
   m_swapchain = swapchain;
+  // The backend just made the eye swapchains for the current mode.
+  m_swapchains_flat =
+      g_ActiveConfig.vr_flat_screen && g_ActiveConfig.stereo_mode != StereoMode::OpenXR;
+  m_swapchain_mode_switch_failed = false;
+  m_flat_rendered_generation = ~u64{0};
   if (!swapchain->SupportsDetachedFrameLoop())
   {
     INFO_LOG_FMT(OPENXR, "OpenXR: backend requires the inline frame flow (no pacing thread).");
@@ -1115,17 +1333,86 @@ void OpenXRManager::StopFrameThread()
   }
   m_frame_thread.join();
   m_frame_thread_running.store(false, std::memory_order_release);
+  {
+    // Nobody asks for replays without the pacing thread.
+    std::lock_guard<std::mutex> lock(m_publish_mutex);
+    m_replay_request_pending.store(false, std::memory_order_release);
+    m_replay_answer_serial = m_replay_request_serial;
+  }
   INFO_LOG_FMT(OPENXR, "OpenXR: XR pacing thread stopped.");
+}
+
+void OpenXRManager::StartInputThread()
+{
+  if (m_input_thread.joinable())
+    return;
+
+  const int poll_hz = Config::Get(Config::GFX_VR_INPUT_POLL_HZ);
+  if (poll_hz <= 0)
+  {
+    INFO_LOG_FMT(OPENXR, "OpenXR: XR input thread disabled by config (input polled per frame).");
+    return;
+  }
+
+  m_input_thread_should_exit.store(false, std::memory_order_release);
+  m_input_thread_running.store(true, std::memory_order_release);
+  m_input_thread = std::thread(&OpenXRManager::InputThreadLoop, this);
+  INFO_LOG_FMT(OPENXR, "OpenXR: XR input thread started ({} Hz).", poll_hz);
+}
+
+void OpenXRManager::StopInputThread()
+{
+  if (!m_input_thread.joinable())
+    return;
+
+  m_input_thread_should_exit.store(true, std::memory_order_release);
+  m_input_thread.join();
+  m_input_thread_running.store(false, std::memory_order_release);
+  INFO_LOG_FMT(OPENXR, "OpenXR: XR input thread stopped.");
+}
+
+void OpenXRManager::InputThreadLoop()
+{
+  Common::SetCurrentThreadName("OpenXR Input");
+#if defined(ANDROID)
+  RegisterCurrentAndroidThread(AndroidThreadType::ApplicationWorker, "OpenXR Input");
+#endif
+
+  // xrSyncActions and xrLocateSpace have no external synchronization requirement, so they can
+  // run here while the pacing thread is inside the frame protocol.
+  bool reset_pending = false;
+  while (!m_input_thread_should_exit.load(std::memory_order_acquire))
+  {
+    if (!m_session_running.load(std::memory_order_acquire))
+    {
+      if (reset_pending)
+      {
+        ResetInputActionsState();
+        reset_pending = false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      continue;
+    }
+
+    const int poll_hz = std::clamp(g_ActiveConfig.vr_input_poll_hz, 30, 1000);
+    const auto period = std::chrono::microseconds(1'000'000 / poll_hz);
+    const auto start = std::chrono::steady_clock::now();
+    UpdateInputActions();
+    reset_pending = true;
+    std::this_thread::sleep_until(start + period);
+  }
 }
 
 void OpenXRManager::ShutdownSession()
 {
   StopFrameThread();
+  StopInputThread();
 
   if (m_session == XR_NULL_HANDLE || !m_session_running.load(std::memory_order_acquire))
     return;
 
   INFO_LOG_FMT(OPENXR, "OpenXR: Requesting running session exit before teardown.");
+  m_exit_requested.store(true, std::memory_order_release);
   const XrResult request_result = xrRequestExitSession(m_session);
   if (XR_FAILED(request_result))
   {
@@ -1193,6 +1480,8 @@ void OpenXRManager::DestroySession()
                                    std::memory_order_release);
   m_max_layer_count = 0;
   m_exit_render_loop = false;
+  m_session_end.store(SessionEnd::None, std::memory_order_release);
+  m_exit_requested.store(false, std::memory_order_release);
   m_frame_state = {XR_TYPE_FRAME_STATE};
   m_view_state_flags = 0;
   m_predicted_display_time_snapshot.store(0, std::memory_order_release);
@@ -1200,18 +1489,37 @@ void OpenXRManager::DestroySession()
   m_should_render_snapshot.store(false, std::memory_order_release);
   m_last_predicted_display_time = 0;
   m_estimated_display_period_ms.store(0.0, std::memory_order_release);
-  m_startup_display_refresh_rate_hz = 0.0f;
+  m_startup_display_refresh_rate_hz.store(0.0f, std::memory_order_release);
 
   {
     std::lock_guard<std::mutex> lock(m_publish_mutex);
     m_published_frame = {};
-    m_published_frame.quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
     m_publish_serial = 0;
+    m_replay_request = {};
+    m_replay_request_serial = 0;
+    m_replay_answer_serial = 0;
+    m_replay_request_pending.store(false, std::memory_order_release);
   }
+  m_replay_available.store(false, std::memory_order_release);
+  m_replay_submit_views = nullptr;
   m_video_handoff_active.store(0, std::memory_order_release);
 
+  {
+    std::lock_guard lock(m_aim_mapping_mutex);
+    m_published_aim_mapping = {};
+  }
   m_views = {};
+  m_views_located = false;
+  m_tracked_views = {};
+  m_replay_tracked_views = {};
   m_eye_views = {};
+  ++m_pose_generation;
+  {
+    std::lock_guard lock(m_input_head_pose_mutex);
+    m_input_head_pose = {};
+    m_input_head_center = {};
+    m_input_eye_views = {};
+  }
   m_rendered_eye_views = {};
   m_submitted_eye_views = {};
   m_present_eye_views = {};
@@ -1224,12 +1532,8 @@ void OpenXRManager::DestroySession()
   m_home_position = {0.f, 0.f, 0.f};
   m_recenter_requested.store(false, std::memory_order_release);
   m_flat_screen_reanchor_pending.store(false, std::memory_order_release);
-  {
-    std::lock_guard lock(m_flat_screen_pose_mutex);
-    m_flat_screen_pose_valid = false;
-    m_flat_screen_pose = {{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f}};
-  }
-  m_flat_quad_layer = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+  ResetFlatScreenAnchor();
+  m_flat_quad_layers = {{{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}}};
   m_controller_anchor_cache_valid = {false, false};
 }
 
@@ -1248,8 +1552,8 @@ void OpenXRManager::PublishFrame(const std::array<XrCompositionLayerProjectionVi
   }
 
   std::lock_guard<std::mutex> lock(m_publish_mutex);
-  m_published_frame = {};
   m_published_frame.valid = true;
+  m_published_frame.generation = m_swapchain_generation.load();
   m_published_frame.is_quad = false;
   m_published_frame.views = views;
   m_published_frame.layer_flags = layer_flags;
@@ -1257,28 +1561,82 @@ void OpenXRManager::PublishFrame(const std::array<XrCompositionLayerProjectionVi
   m_publish_cv.notify_all();
 }
 
-void OpenXRManager::PublishQuadFrame(const XrCompositionLayerQuad& quad)
+void OpenXRManager::SetReplayAvailable(bool available)
 {
+  if (m_replay_available.exchange(available, std::memory_order_acq_rel) == available)
+    return;
   std::lock_guard<std::mutex> lock(m_publish_mutex);
-  m_published_frame = {};
-  m_published_frame.valid = true;
-  m_published_frame.is_quad = true;
-  m_published_frame.is_stereo_quad = false;
-  m_published_frame.quad = quad;
-  m_published_frame.stereo_quad_count = 0;
-  m_publish_serial++;
+  // A request nobody will draw now is answered, so the pacing thread does not wait for it.
+  if (!available && m_replay_request_pending.exchange(false, std::memory_order_acq_rel))
+    m_replay_answer_serial = std::max(m_replay_answer_serial, m_replay_request.serial);
   m_publish_cv.notify_all();
 }
 
-void OpenXRManager::PublishStereoQuadFrame(const std::array<XrCompositionLayerQuad, 2>& quads)
+std::optional<OpenXRManager::ReplayRequest> OpenXRManager::TakeReplayRequest()
 {
   std::lock_guard<std::mutex> lock(m_publish_mutex);
-  m_published_frame = {};
+  if (!m_replay_request_pending.exchange(false, std::memory_order_acq_rel))
+    return std::nullopt;
+  return m_replay_request;
+}
+
+void OpenXRManager::AnswerReplayRequest(u64 serial)
+{
+  std::lock_guard<std::mutex> lock(m_publish_mutex);
+  m_replay_answer_serial = std::max(m_replay_answer_serial, serial);
+  m_publish_cv.notify_all();
+}
+
+bool OpenXRManager::RequestReplayForFrame(XrTime display_time, u64* out_serial)
+{
+  *out_serial = 0;
+  // The views this headset frame will be shown from. Only xrLocateViews: the video thread owns
+  // the live pose state (m_eye_views, the home position, recentering).
+  XrViewLocateInfo locate_info{XR_TYPE_VIEW_LOCATE_INFO};
+  locate_info.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+  locate_info.displayTime = display_time;
+  locate_info.space = m_reference_space;
+  XrViewState view_state{XR_TYPE_VIEW_STATE};
+  std::array<XrView, 2> views{{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}}};
+  uint32_t view_count = static_cast<uint32_t>(views.size());
+  if (XR_FAILED(xrLocateViews(m_session, &locate_info, &view_state, view_count, &view_count,
+                              views.data())) ||
+      view_count < 2 || (view_state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) == 0)
+  {
+    return false;
+  }
+  // Without a valid position the eyes turn around their last tracked one, as in LocateViews.
+  m_replay_tracked_views.Update(views.data(), view_count, view_state.viewStateFlags);
+
+  std::lock_guard<std::mutex> lock(m_publish_mutex);
+  // One request at a time. One the video thread already took is being drawn: wait for it. One
+  // still in the mailbox takes this frame's views instead.
+  const bool outstanding = m_replay_answer_serial < m_replay_request_serial;
+  if (outstanding && !m_replay_request_pending.load(std::memory_order_acquire))
+  {
+    *out_serial = m_replay_request_serial;
+    return false;
+  }
+  if (!outstanding)
+    ++m_replay_request_serial;
+  m_replay_request.serial = m_replay_request_serial;
+  m_replay_request.display_time = display_time;
+  m_replay_request.views = m_replay_tracked_views.GetViews();
+  m_replay_request.swapchain_generation = m_swapchain_generation.load();
+  m_replay_request_pending.store(true, std::memory_order_release);
+  *out_serial = m_replay_request_serial;
+  return true;
+}
+
+void OpenXRManager::PublishQuadFrame(const std::array<XrCompositionLayerQuad, 2>& quads,
+                                     uint32_t quad_count)
+{
+  std::lock_guard<std::mutex> lock(m_publish_mutex);
   m_published_frame.valid = true;
-  m_published_frame.is_quad = false;
-  m_published_frame.is_stereo_quad = true;
-  m_published_frame.stereo_quads = quads;
-  m_published_frame.stereo_quad_count = static_cast<uint32_t>(quads.size());
+  m_published_frame.generation = m_swapchain_generation.load();
+  m_published_frame.is_quad = true;
+  m_published_frame.quads = quads;
+  m_published_frame.quad_count = std::min<uint32_t>(quad_count, 2);
   m_publish_serial++;
   m_publish_cv.notify_all();
 }
@@ -1298,23 +1656,19 @@ void OpenXRManager::CacheSubmittedFrame(
       std::copy_n(projection->views, frame.views.size(), frame.views.begin());
     }
   }
-  else if (layers.size() == 1 && layers[0] != nullptr &&
-           layers[0]->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
+  else if (!layers.empty() && layers.size() <= frame.quads.size() &&
+           std::ranges::all_of(layers, [](const XrCompositionLayerBaseHeader* layer) {
+             return layer != nullptr && layer->type == XR_TYPE_COMPOSITION_LAYER_QUAD;
+           }))
   {
+    // Flat panel: one quad for both eyes, or one per eye.
     frame.valid = true;
     frame.is_quad = true;
-    frame.quad = *reinterpret_cast<const XrCompositionLayerQuad*>(layers[0]);
+    frame.quad_count = static_cast<uint32_t>(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i)
+      frame.quads[i] = *reinterpret_cast<const XrCompositionLayerQuad*>(layers[i]);
   }
-  else if (layers.size() == 2 && layers[0] != nullptr && layers[1] != nullptr &&
-           layers[0]->type == XR_TYPE_COMPOSITION_LAYER_QUAD &&
-           layers[1]->type == XR_TYPE_COMPOSITION_LAYER_QUAD)
-  {
-    frame.valid = true;
-    frame.is_stereo_quad = true;
-    frame.stereo_quad_count = 2;
-    frame.stereo_quads[0] = *reinterpret_cast<const XrCompositionLayerQuad*>(layers[0]);
-    frame.stereo_quads[1] = *reinterpret_cast<const XrCompositionLayerQuad*>(layers[1]);
-  }
+  frame.generation = m_swapchain_generation.load();
 
   std::lock_guard<std::mutex> lock(m_publish_mutex);
   m_published_frame = frame;
@@ -1351,6 +1705,8 @@ void OpenXRManager::FrameThreadLoop()
   u64 stats_start_us = Common::Timer::NowUs();
   u32 stat_cycles = 0, stat_fresh = 0, stat_repeat = 0, stat_empty = 0;
   u32 stat_handoff_waited = 0;  // 50us slices spent waiting out a video-thread handoff
+  // Frame-first cycles that asked for a replay, and those whose replay was not ready in time.
+  u32 stat_replays_requested = 0, stat_replays_late = 0;
   double stat_wait_ms = 0.0, stat_end_ms = 0.0, stat_content_wait_ms = 0.0;
 
   // Smoothed xrEndFrame cost. Cheap on Quest (~0.5ms) but 1–5ms on PC runtimes like
@@ -1362,11 +1718,11 @@ void OpenXRManager::FrameThreadLoop()
   // Heartbeat mode (g_ActiveConfig.vr_eager_heartbeat, read live each cycle so it can be
   // toggled mid-session for A/B testing):
   //
-  // Eager (standalone default): run one cycle per display period and re-submit the last
+  // Eager (opt-in): run one cycle per display period and re-submit the last
   // frame whenever the game is slower — there is no runtime motion smoothing on Quest,
   // so filling every compositor slot is a straight win (measured: 72/72, 0 stales).
   //
-  // Lazy (PC default): wait for the game to publish BEFORE starting a frame cycle, so the
+  // Lazy (the default): wait for the game to publish BEFORE starting a frame cycle, so the
   // runtime sees the app's true cadence. PC runtimes (Virtual Desktop, SteamVR, Meta
   // Link) key their motion smoothing (SSW/ASW) off the app frame rate — a full-rate
   // heartbeat makes them disable it and exposes the raw sub-refresh cadence beat as
@@ -1375,6 +1731,20 @@ void OpenXRManager::FrameThreadLoop()
 
   while (!m_frame_thread_should_exit.load(std::memory_order_acquire))
   {
+    // Parked by PauseFrameThread (eye swapchain recreation): between frames, keeping last_frame.
+    if (m_frame_thread_pause_requested.load(std::memory_order_acquire))
+    {
+      std::unique_lock<std::mutex> lock(m_publish_mutex);
+      m_frame_thread_paused = true;
+      m_publish_cv.notify_all();
+      m_publish_cv.wait(lock, [&] {
+        return !m_frame_thread_pause_requested.load(std::memory_order_acquire) ||
+               m_frame_thread_should_exit.load(std::memory_order_acquire);
+      });
+      m_frame_thread_paused = false;
+      continue;
+    }
+
     const bool eager_heartbeat = g_ActiveConfig.vr_eager_heartbeat;
     const u64 cycle_start_us = Common::Timer::NowUs();
     if (!PollEvents())
@@ -1386,17 +1756,25 @@ void OpenXRManager::FrameThreadLoop()
       continue;
     }
 
-    if (!eager_heartbeat)
+    // Frame-first (VR frame interpolation): a sealed game frame can be drawn again for any
+    // headset frame, so every display period gets a frame drawn from its own head pose. The
+    // cycle starts without waiting for the game, then asks the video thread for a replay.
+    const bool frame_first = m_replay_available.load(std::memory_order_acquire);
+    if (!eager_heartbeat && !frame_first)
     {
       // Pace to the game: block here (outside the XR frame protocol) until a frame is
       // published or the keep-alive interval elapses.
       std::unique_lock<std::mutex> lock(m_publish_mutex);
       m_publish_cv.wait_for(lock, std::chrono::milliseconds(150), [&] {
         return m_publish_serial != consumed_serial ||
-               m_frame_thread_should_exit.load(std::memory_order_acquire);
+               m_replay_available.load(std::memory_order_acquire) ||
+               m_frame_thread_should_exit.load(std::memory_order_acquire) ||
+               m_frame_thread_pause_requested.load(std::memory_order_acquire);
       });
       if (m_frame_thread_should_exit.load(std::memory_order_acquire))
         break;
+      if (m_frame_thread_pause_requested.load(std::memory_order_acquire))
+        continue;
     }
 
     const u64 t0 = Common::Timer::NowUs();
@@ -1439,24 +1817,45 @@ void OpenXRManager::FrameThreadLoop()
       if (static_cast<int64_t>(last_cycle_us) * 1000 > period_ns + period_ns / 4)
         budget_ns = 0;
       // Lazy mode already waited for content before the cycle started; just consume.
-      if (!eager_heartbeat)
+      if (!eager_heartbeat && !frame_first)
         budget_ns = 0;
 #ifdef BAIJI_STEAMVR
       // Steam Frame: let xrWaitFrame own the submission cadence. Waiting for
       // game content here couples heartbeat delivery to emulation jitter; the trace
       // showed 10-15 ms waits despite already having a released frame to submit.
       // Consume whatever is ready and otherwise reuse the last layers immediately.
-      budget_ns = 0;
+      // Frame interpolation is different: this cycle asks for its own image just below, and
+      // without a wait each one would be shown a refresh late.
+      if (!frame_first)
+        budget_ns = 0;
 #endif
 
+      // Frame-first: the replay for this display time, waited for as long as the content
+      // wait above allows. A late one is shown by a later cycle (it is never dropped: once its
+      // image is released, the views of the frame shown must be its own).
+      u64 replay_serial = 0;
+      if (frame_first)
+      {
+        if (RequestReplayForFrame(m_frame_state.predictedDisplayTime, &replay_serial))
+          Core::System::GetInstance().GetFifo().WakeGpuThread();
+        if (replay_serial != 0)
+          stat_replays_requested++;
+      }
+
       std::unique_lock<std::mutex> lock(m_publish_mutex);
-      if (budget_ns > 0 && m_publish_serial == consumed_serial)
+      const auto content_ready = [&] {
+        return replay_serial != 0 ? m_replay_answer_serial >= replay_serial :
+                                    m_publish_serial != consumed_serial;
+      };
+      if (budget_ns > 0 && !content_ready())
       {
         m_publish_cv.wait_for(lock, std::chrono::nanoseconds(budget_ns), [&] {
-          return m_publish_serial != consumed_serial ||
-                 m_frame_thread_should_exit.load(std::memory_order_acquire);
+          return content_ready() || m_frame_thread_should_exit.load(std::memory_order_acquire) ||
+                 m_frame_thread_pause_requested.load(std::memory_order_acquire);
         });
       }
+      if (replay_serial != 0 && !content_ready())
+        stat_replays_late++;
       if (m_publish_serial != consumed_serial)
       {
         last_frame = m_published_frame;
@@ -1484,6 +1883,17 @@ void OpenXRManager::FrameThreadLoop()
       stat_handoff_waited++;
       std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
+    // On Android, Vulkan releases a frame's images and publishes its poses later, on the
+    // submit worker (VulkanOpenXR::FinalizePendingXRFrame), outside the handoff bracket above.
+    // It does both under the graphics queue lock; holding that lock from the last snapshot
+    // through xrEndFrame keeps the submitted pose matched to the front image. Other backends
+    // return an empty lock. PC keeps its unlocked path: its images are released per eye on
+    // the video thread inside the handoff bracket.
+    std::unique_lock<std::mutex> queue_lock;
+#if defined(ANDROID)
+    if (m_swapchain)
+      queue_lock = m_swapchain->AcquireGraphicsQueueLock();
+#endif
     // A publish may have completed during that wait; consume it so the pose we submit
     // matches the image the video thread just made front.
     {
@@ -1507,14 +1917,9 @@ void OpenXRManager::FrameThreadLoop()
     {
       if (last_frame.is_quad)
       {
-        layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_frame.quad));
-      }
-      else if (last_frame.is_stereo_quad)
-      {
-        for (uint32_t i = 0; i < last_frame.stereo_quad_count; ++i)
+        for (uint32_t i = 0; i < last_frame.quad_count; ++i)
         {
-          layers.push_back(
-              reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_frame.stereo_quads[i]));
+          layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_frame.quads[i]));
         }
       }
       else
@@ -1527,8 +1932,11 @@ void OpenXRManager::FrameThreadLoop()
       }
     }
 
+    // should_render, not submit_content: the stop-confirmation prompt shows without game content.
     EndFrameDetached(m_frame_state.predictedDisplayTime, GetActiveBlendMode(), should_render,
-                     layers);
+                     layers, !queue_lock.owns_lock(), last_frame.generation);
+    if (queue_lock.owns_lock())
+      queue_lock.unlock();
 #ifdef BAIJI_STEAMVR
     handoff_lock.unlock();
 #endif
@@ -1553,14 +1961,16 @@ void OpenXRManager::FrameThreadLoop()
       INFO_LOG_FMT(OPENXR,
                    "XRPacing: {:.1f} cycles/s (fresh={} repeat={} empty={}) | per cycle: "
                    "xrWaitFrame={:.2f}ms content_wait={:.2f}ms xrEndFrame={:.2f}ms | "
-                   "handoff_waits={} (x50us)",
-                   stat_cycles / ((now_us - stats_start_us) / 1'000'000.0), stat_fresh,
-                   stat_repeat, stat_empty, stat_wait_ms / stat_cycles,
-                   stat_content_wait_ms / stat_cycles, stat_end_ms / stat_cycles,
-                   stat_handoff_waited);
+                   "handoff_waits={} (x50us) | replays requested={} late={}",
+                   stat_cycles / ((now_us - stats_start_us) / 1'000'000.0), stat_fresh, stat_repeat,
+                   stat_empty, stat_wait_ms / stat_cycles, stat_content_wait_ms / stat_cycles,
+                   stat_end_ms / stat_cycles, stat_handoff_waited, stat_replays_requested,
+                   stat_replays_late);
+      LogGameStall(stat_fresh == 0);
       stats_start_us = now_us;
       stat_cycles = stat_fresh = stat_repeat = stat_empty = 0;
       stat_handoff_waited = 0;
+      stat_replays_requested = stat_replays_late = 0;
       stat_wait_ms = stat_end_ms = stat_content_wait_ms = 0.0;
     }
   }
@@ -1569,9 +1979,27 @@ void OpenXRManager::FrameThreadLoop()
   INFO_LOG_FMT(OPENXR, "OpenXR: XR pacing thread exiting.");
 }
 
+void OpenXRManager::LogGameStall(bool no_fresh_frame)
+{
+  // A game that waits for the GPU forever (a frame-end breakpoint or a draw-done that never
+  // comes) leaves the headset repeating its last frame. Log the GPU FIFO state then: the first
+  // 5 s window without a new frame, and every 30 s while the stall lasts.
+  auto& system = Core::System::GetInstance();
+  if (!no_fresh_frame || Core::GetState(system) != Core::State::Running)
+  {
+    m_stall_windows = 0;
+    return;
+  }
+  if (m_stall_windows++ % 6 != 0)
+    return;
+  WARN_LOG_FMT(OPENXR, "XRPacing: no new frame from the game for {} s. GPU FIFO state:\n{}",
+               m_stall_windows * 5,
+               VideoCommon::DescribeGPUFifoState(VideoCommon::GetGPUFifoState(system)));
+}
+
 void OpenXRManager::CaptureStartupDisplayRefreshRateFromExtension()
 {
-  if (m_startup_display_refresh_rate_hz > 0.0f || m_session == XR_NULL_HANDLE ||
+  if (GetStartupDisplayRefreshRateHz() > 0.0f || m_session == XR_NULL_HANDLE ||
       m_xrGetDisplayRefreshRateFB == nullptr)
   {
     return;
@@ -1591,12 +2019,12 @@ void OpenXRManager::CaptureStartupDisplayRefreshRateFromExtension()
 
 void OpenXRManager::SetStartupDisplayRefreshRate(float refresh_rate_hz, std::string_view source)
 {
-  if (m_startup_display_refresh_rate_hz > 0.0f || refresh_rate_hz <= 0.0f)
+  if (GetStartupDisplayRefreshRateHz() > 0.0f || refresh_rate_hz <= 0.0f)
     return;
 
-  m_startup_display_refresh_rate_hz = refresh_rate_hz;
+  m_startup_display_refresh_rate_hz.store(refresh_rate_hz, std::memory_order_release);
   INFO_LOG_FMT(OPENXR, "OpenXR: Startup display refresh rate is {:.2f} Hz from {}.",
-               m_startup_display_refresh_rate_hz, source);
+               refresh_rate_hz, source);
   Config::OnConfigChanged();
 }
 
@@ -1695,6 +2123,10 @@ bool OpenXRManager::InitializeInputActions()
                      XR_ACTION_TYPE_BOOLEAN_INPUT) ||
       !create_action(&m_action_frame_y_click, "frame_y_click", "Y Button",
                      XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+      !create_action(&m_action_button_3_click, "button_3_click", "Button 3",
+                     XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+      !create_action(&m_action_button_4_click, "button_4_click", "Button 4",
+                     XR_ACTION_TYPE_BOOLEAN_INPUT) ||
       !create_action(&m_action_menu_click, "menu_click", "Menu Button",
                      XR_ACTION_TYPE_BOOLEAN_INPUT) ||
       !create_action(&m_action_system_click, "system_click", "System Button",
@@ -1710,6 +2142,8 @@ bool OpenXRManager::InitializeInputActions()
       !create_action(&m_action_dpad_left_click, "dpad_left_click", "D-Pad Left",
                      XR_ACTION_TYPE_BOOLEAN_INPUT) ||
       !create_action(&m_action_dpad_right_click, "dpad_right_click", "D-Pad Right",
+                     XR_ACTION_TYPE_BOOLEAN_INPUT) ||
+      !create_action(&m_action_shoulder_click, "shoulder_click", "Shoulder Button",
                      XR_ACTION_TYPE_BOOLEAN_INPUT) ||
       !create_action(&m_action_thumbstick_click, "thumbstick_click", "Thumbstick Click",
                      XR_ACTION_TYPE_BOOLEAN_INPUT) ||
@@ -1729,8 +2163,7 @@ bool OpenXRManager::InitializeInputActions()
                      XR_ACTION_TYPE_FLOAT_INPUT) ||
       !create_action(&m_action_aim_pose, "aim_pose", "Aim Pose", XR_ACTION_TYPE_POSE_INPUT) ||
       !create_action(&m_action_grip_pose, "grip_pose", "Grip Pose", XR_ACTION_TYPE_POSE_INPUT) ||
-      !create_action(&m_action_haptic, "haptic", "Haptic Output",
-                     XR_ACTION_TYPE_VIBRATION_OUTPUT))
+      !create_action(&m_action_haptic, "haptic", "Haptic Output", XR_ACTION_TYPE_VIBRATION_OUTPUT))
   {
     DestroyInputActions();
     return false;
@@ -2163,6 +2596,8 @@ void OpenXRManager::DestroyInputActions()
   m_action_secondary_click = XR_NULL_HANDLE;
   m_action_frame_x_click = XR_NULL_HANDLE;
   m_action_frame_y_click = XR_NULL_HANDLE;
+  m_action_button_3_click = XR_NULL_HANDLE;
+  m_action_button_4_click = XR_NULL_HANDLE;
   m_action_menu_click = XR_NULL_HANDLE;
   m_action_system_click = XR_NULL_HANDLE;
   m_action_view_click = XR_NULL_HANDLE;
@@ -2171,6 +2606,7 @@ void OpenXRManager::DestroyInputActions()
   m_action_dpad_down_click = XR_NULL_HANDLE;
   m_action_dpad_left_click = XR_NULL_HANDLE;
   m_action_dpad_right_click = XR_NULL_HANDLE;
+  m_action_shoulder_click = XR_NULL_HANDLE;
   m_action_thumbstick_click = XR_NULL_HANDLE;
   m_action_trigger_click = XR_NULL_HANDLE;
   m_action_squeeze_click = XR_NULL_HANDLE;
@@ -2188,6 +2624,8 @@ void OpenXRManager::DestroyInputActions()
 void OpenXRManager::ResetInputActionsState()
 {
   m_haptics_active = {false, false};
+  m_haptic_pulse_until_us = {};
+  ResetMenuGate();
   Common::VR::OpenXRInputState::Reset();
 }
 
@@ -2279,12 +2717,252 @@ void OpenXRManager::SetSessionFocused(bool focused, bool pause_emulation_when_un
     Core::SetState(system, Core::State::Running);
 }
 
+void OpenXRManager::ResetInputActionsStateUnlessPolling()
+{
+  if (!IsInputThreadActive())
+    ResetInputActionsState();
+}
+
+void OpenXRManager::ResetMenuGate()
+{
+  if (m_menu_gate.input.open)
+    HideMenuLayer();
+  // Keep the open serial counting up across resets so a stale SetMenuLayer can never match.
+  const uint32_t open_serial = m_menu_gate.input.open_serial;
+  m_menu_gate = {};
+  m_menu_gate.input.open_serial = open_serial;
+}
+
+void OpenXRManager::UpdateMenuGate(
+    const std::array<Common::VR::OpenXRControllerState, 2>& controllers)
+{
+  MenuGateState& gate = m_menu_gate;
+  Common::VR::OpenXRMenuInput& menu = gate.input;
+
+  // Time since the previous update: the input thread calls this far more often than once per
+  // frame, so the display period would scroll several times too fast.
+  const u64 update_now_us = Common::Timer::NowUs();
+  const double period_s =
+      gate.last_update_us == 0 ?
+          0.0 :
+          std::clamp(static_cast<double>(update_now_us - gate.last_update_us) / 1e6, 0.0, 0.1);
+  gate.last_update_us = update_now_us;
+
+  bool toggle = false;
+  switch (Config::Get(Config::GFX_VR_MENU_TOGGLE_BUTTON))
+  {
+  case VRMenuToggleButton::LeftThumbstick:
+    toggle = controllers[0].thumbstick_button;
+    break;
+  case VRMenuToggleButton::RightThumbstick:
+    toggle = controllers[1].thumbstick_button;
+    break;
+  case VRMenuToggleButton::LeftMenu:
+    toggle = controllers[0].menu_button;
+    break;
+  case VRMenuToggleButton::Disabled:
+  default:
+    break;
+  }
+  // The left menu button also closes the menu (the right one is reserved by most runtimes).
+  const bool close = controllers[0].menu_button;
+  const bool toggle_pressed = toggle && !gate.previous_toggle;
+  const bool close_pressed = close && !gate.previous_close;
+  gate.previous_toggle = toggle;
+  gate.previous_close = close;
+
+  const MenuRequest request = m_menu_request.exchange(MenuRequest::None);
+  const bool capture = menu.open && m_menu_binding_capture.load(std::memory_order_acquire);
+  menu.binding_capture = capture;
+  bool open = menu.open;
+  if (!open)
+  {
+    // The panel is drawn at present time: refuse to open over a paused or stalled game, it
+    // would never appear.
+    constexpr u64 present_timeout_us = 500'000;
+    const u64 last_present_us = m_menu_last_present_us.load(std::memory_order_acquire);
+    const bool presents_alive =
+        last_present_us != 0 && Common::Timer::NowUs() - last_present_us < present_timeout_us;
+    if ((toggle_pressed || request == MenuRequest::Open) && presents_alive)
+      open = true;
+  }
+  else if ((!capture && (toggle_pressed || close_pressed)) || request == MenuRequest::Close)
+  {
+    open = false;
+  }
+
+  const auto select_pressed = [&](size_t hand) {
+    const Common::VR::OpenXRControllerState& controller = controllers[hand];
+    // Hysteresis keeps a half-pulled trigger from chattering.
+    const float threshold = gate.select_held[hand] ? 0.45f : 0.6f;
+    return controller.connected &&
+           (controller.trigger_value > threshold || controller.primary_button);
+  };
+
+  if (open != menu.open)
+  {
+    menu.open = open;
+    if (open)
+    {
+      ++menu.open_serial;
+      for (size_t hand = 0; hand < controllers.size(); ++hand)
+      {
+        gate.select_held[hand] = false;
+        gate.select_armed[hand] = !select_pressed(hand);
+      }
+      std::lock_guard lock(m_menu_layer_mutex);
+      m_menu_layer_serial = menu.open_serial;
+      m_menu_layer_visible = false;
+      INFO_LOG_FMT(OPENXR, "VRMenu: opened (serial {})", menu.open_serial);
+    }
+    else
+    {
+      // Hide right away rather than waiting for the video thread, which may be stalled.
+      HideMenuLayer();
+      for (size_t hand = 0; hand < controllers.size(); ++hand)
+      {
+        if (gate.select_held[hand])
+          ++menu.select_releases[hand];
+        gate.select_held[hand] = false;
+      }
+      INFO_LOG_FMT(OPENXR, "VRMenu: closed");
+    }
+    // Whatever opened or closed the menu is still held; keep it from the game until released.
+    gate.release_pending = true;
+  }
+
+  if (menu.open)
+  {
+    for (size_t hand = 0; hand < controllers.size(); ++hand)
+    {
+      const bool pressed = select_pressed(hand);
+      if (capture)
+      {
+        // The buttons being bound are not menu input. Re-arm only once released.
+        if (gate.select_held[hand])
+          ++menu.select_releases[hand];
+        gate.select_held[hand] = false;
+        gate.select_armed[hand] = false;
+        continue;
+      }
+      if (!gate.select_armed[hand])
+      {
+        gate.select_armed[hand] = !pressed;
+      }
+      else if (pressed != gate.select_held[hand])
+      {
+        gate.select_held[hand] = pressed;
+        if (pressed)
+          ++menu.select_presses[hand];
+        else
+          ++menu.select_releases[hand];
+      }
+
+      // Scroll: thumbstick Y past a dead zone, up to 8 wheel steps per second.
+      const float y = controllers[hand].thumbstick_y;
+      const float magnitude = std::max(0.0f, (std::abs(y) - 0.25f) / 0.75f);
+      if (magnitude > 0.0f)
+      {
+        menu.wheel_steps[hand] +=
+            std::copysign(magnitude, y) * 8.0f * static_cast<float>(period_s);
+      }
+    }
+  }
+  else if (gate.release_pending)
+  {
+    bool any_held = false;
+    for (const Common::VR::OpenXRControllerState& controller : controllers)
+    {
+      any_held |= controller.AnyButtonPressed() || controller.trigger_value > 0.2f ||
+                  controller.squeeze_value > 0.2f;
+    }
+    gate.release_pending = any_held;
+  }
+
+  menu.input_withheld = menu.open || gate.release_pending;
+}
+
+void OpenXRManager::SetMenuLayer(const MenuLayerDesc& layer, uint32_t open_serial)
+{
+  std::lock_guard lock(m_menu_layer_mutex);
+  if (open_serial == 0 || open_serial != m_menu_layer_serial)
+    return;
+
+  m_menu_layer = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+  // The panel is rendered with premultiplied alpha (see ImGuiRenderer::TargetDesc::write_alpha).
+  m_menu_layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+  m_menu_layer.space = m_reference_space;
+  m_menu_layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+  m_menu_layer.pose = layer.pose;
+  m_menu_layer.size = layer.size;
+  m_menu_layer.subImage.swapchain = layer.swapchain;
+  m_menu_layer.subImage.imageArrayIndex = 0;
+  m_menu_layer.subImage.imageRect.offset = {0, 0};
+  m_menu_layer.subImage.imageRect.extent = layer.image_size;
+  m_menu_layer_visible = layer.swapchain != XR_NULL_HANDLE;
+  m_menu_handle = layer.handle;
+  m_menu_beams = layer.beams;
+  m_menu_beam_count =
+      std::min<uint32_t>(layer.beam_count, static_cast<uint32_t>(m_menu_beams.size()));
+}
+
+void OpenXRManager::HideMenuLayer()
+{
+  std::lock_guard lock(m_menu_layer_mutex);
+  m_menu_layer_visible = false;
+  m_menu_layer_serial = 0;
+}
+
+void OpenXRManager::RequestMenuOpen(bool open)
+{
+  m_menu_request.store(open ? MenuRequest::Open : MenuRequest::Close, std::memory_order_release);
+}
+
+void OpenXRManager::InjectMenuDebugPointer(float u, float v, bool click)
+{
+  std::lock_guard lock(m_menu_debug_pointer_mutex);
+  m_menu_debug_pointer = {true, std::clamp(u, 0.0f, 1.0f), std::clamp(v, 0.0f, 1.0f), click};
+  m_menu_debug_pointer_time_us = Common::Timer::NowUs();
+}
+
+OpenXRManager::MenuDebugPointer OpenXRManager::TakeMenuDebugPointer()
+{
+  constexpr u64 DEBUG_POINTER_DURATION_US = 5'000'000;
+  std::lock_guard lock(m_menu_debug_pointer_mutex);
+  if (!m_menu_debug_pointer.active ||
+      Common::Timer::NowUs() - m_menu_debug_pointer_time_us > DEBUG_POINTER_DURATION_US)
+  {
+    m_menu_debug_pointer.active = false;
+    return {};
+  }
+  const MenuDebugPointer pointer = m_menu_debug_pointer;
+  m_menu_debug_pointer.click = false;
+  return pointer;
+}
+
+void OpenXRManager::NotifyMenuPresent()
+{
+  m_menu_last_present_us.store(Common::Timer::NowUs(), std::memory_order_release);
+}
+
 void OpenXRManager::UpdateHaptics()
 {
   if (!m_session_running || m_session == XR_NULL_HANDLE || m_action_haptic == XR_NULL_HANDLE)
     return;
 
-  const auto haptics = Common::VR::OpenXRInputState::GetHaptics();
+  const u64 now_us = Common::Timer::NowUs();
+  // The input thread calls this hundreds of times a second: re-sending the 50 ms rumble pulse
+  // on every call would flood the runtime, so game rumble is refreshed every 10 ms. One-shot
+  // UI pulses go out at once.
+  constexpr u64 RUMBLE_REFRESH_INTERVAL_US = 10'000;
+  if (now_us - m_last_haptics_update_us < RUMBLE_REFRESH_INTERVAL_US)
+  {
+    const auto pending = Common::VR::OpenXRInputState::GetHaptics();
+    if (pending.pulse_amplitude[0] <= 0.001f && pending.pulse_amplitude[1] <= 0.001f)
+      return;
+  }
+  m_last_haptics_update_us = now_us;
+  const auto haptics = Common::VR::OpenXRInputState::TakeHaptics();
 
   // Re-send short pulses while active to approximate continuous rumble.
   constexpr XrDuration vibration_duration_ns = 50'000'000;
@@ -2295,11 +2973,30 @@ void OpenXRManager::UpdateHaptics()
     if (hand_path == XR_NULL_PATH)
       continue;
 
-    const float amplitude = std::clamp(haptics.amplitude[hand], 0.0f, 1.0f);
+    // Game rumble pauses while the in-game VR menu is open.
+    const float amplitude =
+        m_menu_gate.input.open ? 0.0f : std::clamp(haptics.amplitude[hand], 0.0f, 1.0f);
 
     XrHapticActionInfo action_info{XR_TYPE_HAPTIC_ACTION_INFO};
     action_info.action = m_action_haptic;
     action_info.subactionPath = hand_path;
+
+    // One-shot UI pulse (VR menu click feedback).
+    if (haptics.pulse_amplitude[hand] > 0.001f && haptics.pulse_duration_ns[hand] > 0)
+    {
+      XrHapticVibration vibration{XR_TYPE_HAPTIC_VIBRATION};
+      vibration.amplitude = haptics.pulse_amplitude[hand];
+      vibration.frequency = XR_FREQUENCY_UNSPECIFIED;
+      vibration.duration = haptics.pulse_duration_ns[hand];
+      xrApplyHapticFeedback(
+          m_session, &action_info, reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+      m_haptics_active[hand] = true;
+      m_haptic_pulse_until_us[hand] =
+          now_us + static_cast<u64>(haptics.pulse_duration_ns[hand] / 1000);
+      continue;
+    }
+    if (amplitude <= 0.001f && now_us < m_haptic_pulse_until_us[hand])
+      continue;
 
     if (amplitude > 0.001f)
     {
@@ -2320,12 +3017,12 @@ void OpenXRManager::UpdateHaptics()
   }
 }
 
-XrTime OpenXRManager::GetInputSampleTime()
+XrTime OpenXRManager::GetNowTime()
 {
-  const XrTime display_time = m_frame_state.predictedDisplayTime;
+  constexpr XrTime unavailable = 0;
 #if defined(_WIN32)
   if (!IsExtensionEnabled(XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME))
-    return display_time;
+    return unavailable;
   if (!m_pfn_convert_now_to_time)
   {
     xrGetInstanceProcAddr(m_instance, "xrConvertWin32PerformanceCounterToTimeKHR",
@@ -2340,12 +3037,12 @@ XrTime OpenXRManager::GetInputSampleTime()
             m_pfn_convert_now_to_time)(m_instance, &qpc, &now_time)) &&
         now_time > 0)
     {
-      return std::min(display_time, now_time);
+      return now_time;
     }
   }
 #elif defined(ANDROID)
   if (!IsExtensionEnabled(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME))
-    return display_time;
+    return unavailable;
   if (!m_pfn_convert_now_to_time)
   {
     xrGetInstanceProcAddr(m_instance, "xrConvertTimespecTimeToTimeKHR",
@@ -2360,11 +3057,20 @@ XrTime OpenXRManager::GetInputSampleTime()
             m_pfn_convert_now_to_time)(m_instance, &ts, &now_time)) &&
         now_time > 0)
     {
-      return std::min(display_time, now_time);
+      return now_time;
     }
   }
 #endif
-  return display_time;
+  return unavailable;
+}
+
+XrTime OpenXRManager::GetInputSampleTime()
+{
+  const XrTime display_time = GetPredictedDisplayTime();
+  const XrTime now = GetNowTime();
+  if (now <= 0)
+    return display_time;
+  return display_time > 0 ? std::min(display_time, now) : now;
 }
 
 void OpenXRManager::UpdateInputActions()
@@ -2379,12 +3085,39 @@ void OpenXRManager::UpdateInputActions()
   XrActionsSyncInfo sync_info{XR_TYPE_ACTIONS_SYNC_INFO};
   sync_info.countActiveActionSets = 1;
   sync_info.activeActionSets = &active_action_set;
+
+  // Rendering-coupled consumers (Controller Anchor) need poses at the predicted display
+  // time so anchored elements stay glued to the rendered frame; pure input consumers (the
+  // Wii pointer, motion) want measured poses at "now" — prediction extrapolates fast
+  // controller motion several frames ahead and sprays the aim ray.
+  // The input thread polls between frames and wants the measured pose of each poll. The
+  // per-frame fallback never samples later than the frame's display time.
+  const auto get_input_time = [this] {
+    if (IsInputThreadActive())
+    {
+      if (const XrTime now = GetNowTime(); now > 0)
+        return now;
+    }
+    return GetInputSampleTime();
+  };
+
   const XrResult sync_result = xrSyncActions(m_session, &sync_info);
   if (sync_result == XR_SESSION_NOT_FOCUSED)
   {
-    // XR_SESSION_NOT_FOCUSED is a success code but means input is inactive.
-    // Don't reset state — keep previous connected status to avoid flicker in UI.
     SetSessionFocused(false);
+    // XR_SESSION_NOT_FOCUSED is a success code: the runtime has the input (its system menu,
+    // another app) and every action reads inactive. Keep the controllers connected at their last
+    // poses, so that the UI does not flicker, but at rest: a button or stick held as focus left
+    // must not stay held in the game until focus returns. The sample time still advances, so
+    // the Wii Remote's motion reads the frozen poses as still.
+    Common::VR::OpenXRInputSnapshot snapshot = Common::VR::OpenXRInputState::GetSnapshot();
+    for (Common::VR::OpenXRControllerState& controller : snapshot.controllers)
+      controller.ReleaseControls();
+    UpdateMenuGate(snapshot.controllers);
+    Common::VR::OpenXRInputState::SetControllers(
+        snapshot.controllers, snapshot.runtime_active, snapshot.head_pose, snapshot.head_view_pose,
+        snapshot.interaction_profiles, false, get_input_time(), m_menu_gate.input,
+        snapshot.view_units_per_meter, snapshot.head_rig_pose, snapshot.eye_views);
     return;
   }
   if (XR_FAILED(sync_result))
@@ -2396,12 +3129,13 @@ void OpenXRManager::UpdateInputActions()
 
   std::array<Common::VR::OpenXRControllerState, 2> controllers{};
   std::array<bool, 2> actions_active{};
+  // The rig and the game view as the video thread last published them: its live pose state
+  // changes while this runs.
+  const AimMapping mapping = GetPublishedAimMapping();
 
-  // Rendering-coupled consumers (Controller Anchor) need poses at the predicted display
-  // time so anchored elements stay glued to the rendered frame; pure input consumers (the
-  // Wii pointer, motion) want measured poses at "now" — prediction extrapolates fast
-  // controller motion several frames ahead and sprays the aim ray.
-  const XrTime input_time = GetInputSampleTime();
+  const XrTime input_time = get_input_time();
+  const XrTime predicted_display_time = GetPredictedDisplayTime();
+  const XrTime display_time = predicted_display_time > 0 ? predicted_display_time : input_time;
 
   const auto locate_space_state = [this](XrSpace space, XrTime time,
                                          Common::VR::OpenXRPoseState* pose_state,
@@ -2494,6 +3228,8 @@ void OpenXRManager::UpdateInputActions()
     controller.secondary_button = get_boolean(m_action_secondary_click);
     controller.frame_x_button = get_boolean(m_action_frame_x_click);
     controller.frame_y_button = get_boolean(m_action_frame_y_click);
+    controller.button_3 = get_boolean(m_action_button_3_click);
+    controller.button_4 = get_boolean(m_action_button_4_click);
     controller.menu_button = get_boolean(m_action_menu_click);
     controller.system_button = get_boolean(m_action_system_click);
     controller.view_button = get_boolean(m_action_view_click);
@@ -2502,6 +3238,12 @@ void OpenXRManager::UpdateInputActions()
     controller.dpad_down = get_boolean(m_action_dpad_down_click);
     controller.dpad_left = get_boolean(m_action_dpad_left_click);
     controller.dpad_right = get_boolean(m_action_dpad_right_click);
+    controller.shoulder_button = get_boolean(m_action_shoulder_click) || controller.bumper_button;
+    // The Frame's own names for buttons the VR menu and the VR game patches know by role.
+    controller.button_3 |= controller.frame_y_button;
+    controller.button_4 |= controller.frame_x_button;
+    if (hand == 0)
+      controller.menu_button |= controller.view_button;
     controller.thumbstick_button = get_boolean(m_action_thumbstick_click);
 
     const bool trigger_click = get_boolean(m_action_trigger_click);
@@ -2513,10 +3255,30 @@ void OpenXRManager::UpdateInputActions()
     controller.thumbstick_x = std::clamp(get_float(m_action_thumbstick_x), -1.0f, 1.0f);
     controller.thumbstick_y = std::clamp(get_float(m_action_thumbstick_y), -1.0f, 1.0f);
 
-    locate_space_state(m_aim_spaces[hand], m_frame_state.predictedDisplayTime,
-                       &controller.aim_pose, nullptr);
+    locate_space_state(m_aim_spaces[hand], display_time, &controller.aim_pose, nullptr);
     locate_space_state(m_grip_spaces[hand], input_time, &controller.grip_pose,
                        &controller.grip_velocity);
+    // The agent's hand (SetAgentPose): still, one pose for the aim, the grip and the pointer.
+    const std::optional<XrPosef> agent_hand = GetAgentHandPose(hand);
+    if (agent_hand)
+    {
+      controller.aim_pose.valid = true;
+      controller.aim_pose.position = {agent_hand->position.x, agent_hand->position.y,
+                                      agent_hand->position.z};
+      controller.aim_pose.orientation = {agent_hand->orientation.x, agent_hand->orientation.y,
+                                         agent_hand->orientation.z, agent_hand->orientation.w};
+      controller.grip_pose = controller.aim_pose;
+      controller.grip_velocity = {.linear_valid = true, .angular_valid = true};
+    }
+    // For VR game patches: the display-time aim seen from the game camera, like the Controller
+    // Anchor (a patch writes game memory that is rendered at about that time).
+    ComputeViewPose(mapping, controller.aim_pose, &controller.view_pose);
+    ComputeRigPose(mapping, controller.aim_pose, &controller.rig_pose);
+    if (m_game_camera_pitch.load(std::memory_order_relaxed) != 0.0f)
+      ComputeViewPose(mapping, controller.aim_pose, &controller.level_view_pose, false);
+    else
+      controller.level_view_pose = controller.view_pose;
+    controller.screen_up = ComputeScreenUp(mapping);
 
     // Absolute pointing target for the emulated Wii Remote IR: where the aim ray meets
     // the virtual screen the renderer is actually displaying. Uses a dedicated measured
@@ -2524,22 +3286,43 @@ void OpenXRManager::UpdateInputActions()
     // Controller Anchor, which must match the rendered frame.
     Common::VR::OpenXRPoseState input_aim;
     locate_space_state(m_aim_spaces[hand], input_time, &input_aim, nullptr);
-    ComputeVirtualScreenHit(input_aim.valid ? input_aim : controller.aim_pose,
-                            &controller.screen_hit);
+    controller.pointer_pose = input_aim.valid && !agent_hand ? input_aim : controller.aim_pose;
+    ComputeVirtualScreenHit(mapping, controller.pointer_pose, &controller.screen_hit);
 
     controller.trigger_button = trigger_click || controller.trigger_value > 0.5f;
     controller.squeeze_button =
         squeeze_click || std::max(controller.squeeze_value, controller.squeeze_force) > 0.5f;
     actions_active[hand] = action_seen;
     controller.connected = action_seen || controller.aim_pose.valid || controller.grip_pose.valid;
+
+    // The agent's controls (SetAgentControls) in place of the controller's.
+    if (const std::optional<AgentControls> agent = GetAgentControls(hand))
+    {
+      controller.thumbstick_x = std::clamp(agent->thumbstick_x, -1.0f, 1.0f);
+      controller.thumbstick_y = std::clamp(agent->thumbstick_y, -1.0f, 1.0f);
+      controller.trigger_value = std::clamp(agent->trigger, 0.0f, 1.0f);
+      controller.squeeze_value = std::clamp(agent->squeeze, 0.0f, 1.0f);
+      controller.squeeze_force = controller.squeeze_value;
+      controller.primary_button = agent->primary;
+      controller.secondary_button = agent->secondary;
+      controller.button_3 = agent->button_3;
+      controller.button_4 = agent->button_4;
+      controller.menu_button = agent->menu;
+      controller.shoulder_button = agent->shoulder;
+      controller.thumbstick_button = agent->thumbstick;
+      controller.trigger_button = controller.trigger_value > 0.5f;
+      controller.squeeze_button = controller.squeeze_value > 0.5f;
+      controller.connected = true;
+    }
   }
 
-  // Throttled periodic diagnostic log (~every 5 seconds at 60fps).
-  static uint64_t s_sync_log_counter = 0;
-  if ((++s_sync_log_counter % 300) == 1)
+  // Throttled periodic diagnostic log.
+  const u64 log_now_us = Common::Timer::NowUs();
+  if (log_now_us - m_last_input_log_us >= 5'000'000)
   {
     const auto& left = controllers[0];
     const auto& right = controllers[1];
+    m_last_input_log_us = log_now_us;
     INFO_LOG_FMT(OPENXR,
                  "OpenXR input: sync={} focused={} "
                  "L{{connected={} active={} profile={} buttons=[A={},B={},X={},Y={},menu={},"
@@ -2560,29 +3343,49 @@ void OpenXRManager::UpdateInputActions()
                  right.thumbstick_x, right.thumbstick_y);
   }
 
-  // Provide the HMD center pose for IR pointing and world-locked UI placement. Eye orientations
-  // are effectively identical; average the positions to remove the left-eye IPD offset.
+  // Provide HMD head orientation for IR pointer reference direction.
+  // Use left eye orientation as a proxy for head center (negligible difference from averaged).
+  // This runs on the pacing thread, so read LocateViews' snapshot rather than m_eye_views.
+  XrPosef eye_pose;
+  XrPosef eye_center;
+  std::array<Common::VR::OpenXREyeViewState, 2> eye_views;
+  {
+    std::lock_guard lock(m_input_head_pose_mutex);
+    eye_pose = m_input_head_pose;
+    eye_center = m_input_head_center;
+    eye_views = m_input_eye_views;
+  }
   Common::VR::OpenXRPoseState head_pose;
-  if (m_eye_views[0].pose.orientation.w != 0.0f || m_eye_views[0].pose.orientation.x != 0.0f ||
-      m_eye_views[0].pose.orientation.y != 0.0f || m_eye_views[0].pose.orientation.z != 0.0f)
+  Common::VR::OpenXRPoseState head_view_pose;
+  Common::VR::OpenXRPoseState head_rig_pose;
+  if (eye_pose.orientation.w != 0.0f || eye_pose.orientation.x != 0.0f ||
+      eye_pose.orientation.y != 0.0f || eye_pose.orientation.z != 0.0f)
   {
     head_pose.valid = true;
-    head_pose.orientation = {m_eye_views[0].pose.orientation.x,
-                             m_eye_views[0].pose.orientation.y,
-                             m_eye_views[0].pose.orientation.z,
-                             m_eye_views[0].pose.orientation.w};
-    head_pose.position = {(m_eye_views[0].pose.position.x + m_eye_views[1].pose.position.x) * 0.5f,
-                          (m_eye_views[0].pose.position.y + m_eye_views[1].pose.position.y) * 0.5f,
-                          (m_eye_views[0].pose.position.z + m_eye_views[1].pose.position.z) * 0.5f};
+    head_pose.orientation = {eye_pose.orientation.x, eye_pose.orientation.y, eye_pose.orientation.z,
+                             eye_pose.orientation.w};
+    // The eyes' center rather than the left eye: world-locked UI is placed from it.
+    head_pose.position = {eye_center.position.x, eye_center.position.y, eye_center.position.z};
+    // For VR game patches: the eyes' center seen from the game camera, e.g. to cast a ray from
+    // the eyes through a point of the virtual screen. Without tracking the eyes are rendered at
+    // the home orientation (GetTrackingAdjustedEyeViews), whatever the head does.
+    Common::VR::OpenXRPoseState center = head_pose;
+    center.position = {eye_center.position.x, eye_center.position.y, eye_center.position.z};
+    if (mapping.tracking_none)
+      center.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+    ComputeViewPose(mapping, center, &head_view_pose);
+    ComputeRigPose(mapping, center, &head_rig_pose);
   }
 
   std::array<std::string, 2> profile_strings;
   for (size_t hand = 0; hand < 2; ++hand)
     profile_strings[hand] = PathToString(m_instance, m_logged_interaction_profiles[hand]);
 
-  Common::VR::OpenXRInputState::SetControllers(controllers, true, head_pose,
-                                               profile_strings, m_session_focused,
-                                               input_time);
+  UpdateMenuGate(controllers);
+
+  Common::VR::OpenXRInputState::SetControllers(
+      controllers, true, head_pose, head_view_pose, profile_strings, m_session_focused, input_time,
+      m_menu_gate.input, mapping.units_per_meter, head_rig_pose, eye_views);
   UpdateStopConfirmationInput(controllers);
 
   UpdateHaptics();
@@ -2704,8 +3507,9 @@ bool OpenXRManager::PollEvents()
     }
     case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
       WARN_LOG_FMT(OPENXR, "OpenXR: Instance loss pending — stopping VR.");
+      NoteSessionEnd(SessionEnd::RuntimeLost);
       m_exit_render_loop = true;
-      ResetInputActionsState();
+      ResetInputActionsStateUnlessPolling();
       return false;
 
     case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
@@ -2811,21 +3615,63 @@ void OpenXRManager::HandleSessionStateChange(XrSessionState new_state)
     }
     m_session_running = false;
     SetSessionFocused(false, false);
-    ResetInputActionsState();
+    ResetInputActionsStateUnlessPolling();
     INFO_LOG_FMT(OPENXR, "OpenXR: Session stopped.");
     break;
   }
 
   case XR_SESSION_STATE_LOSS_PENDING:
   case XR_SESSION_STATE_EXITING:
+    NoteSessionEnd(new_state == XR_SESSION_STATE_LOSS_PENDING ? SessionEnd::Lost :
+                                                                SessionEnd::Exited);
     m_exit_render_loop = true;
     m_session_running = false;
     SetSessionFocused(false, false);
-    ResetInputActionsState();
+    ResetInputActionsStateUnlessPolling();
     break;
 
   default:
     break;
+  }
+}
+
+std::string_view OpenXRManager::DescribeSessionEnd(SessionEnd end)
+{
+  switch (end)
+  {
+  case SessionEnd::Exited:
+    return "the OpenXR runtime closed the session";
+  case SessionEnd::Lost:
+    return "the headset was lost";
+  case SessionEnd::RuntimeLost:
+    return "the OpenXR runtime is shutting down";
+  case SessionEnd::None:
+    break;
+  }
+  return {};
+}
+
+void OpenXRManager::NoteSessionEnd(SessionEnd end)
+{
+  if (m_session == XR_NULL_HANDLE || m_exit_requested.load(std::memory_order_acquire))
+    return;
+  SessionEnd expected = SessionEnd::None;
+  if (!m_session_end.compare_exchange_strong(expected, end, std::memory_order_acq_rel))
+    return;
+
+  // The game goes on: stopping it could lose progress, and a new session on the same graphics
+  // device is not something every runtime and backend survives. A new start returns to VR.
+  WARN_LOG_FMT(OPENXR, "OpenXR: VR ended: {}. The game goes on without VR.",
+               DescribeSessionEnd(end));
+  // Not for the controller mapping dialogs' session, which runs without a game.
+  if (g_openxr.get() == this)
+  {
+    // Rendered as without VR from the next frame: without a session the frames were black.
+    SetVRStopped(true);
+    OSD::AddMessage(WrapForOSD(fmt::format("VR ended: {}.\nThe game goes on in this window: stop "
+                                           "it and start it again to return to VR.",
+                                           DescribeSessionEnd(end))),
+                    60000, OSD::Color::RED);
   }
 }
 
@@ -2844,7 +3690,7 @@ bool OpenXRManager::WaitFrame()
   m_should_render_snapshot.store(m_frame_state.shouldRender == XR_TRUE,
                                  std::memory_order_release);
 
-  if (m_startup_display_refresh_rate_hz <= 0.0f && m_frame_state.predictedDisplayPeriod > 0)
+  if (GetStartupDisplayRefreshRateHz() <= 0.0f && m_frame_state.predictedDisplayPeriod > 0)
   {
     constexpr double ns_per_second = 1000000000.0;
     SetStartupDisplayRefreshRate(
@@ -2868,14 +3714,21 @@ bool OpenXRManager::WaitFrame()
   }
 
   m_last_predicted_display_time = m_frame_state.predictedDisplayTime;
-  UpdateInputActions();
+  if (!IsInputThreadActive())
+    UpdateInputActions();
   return true;
 }
 
 bool OpenXRManager::BeginFrame()
 {
-  if (m_swapchain && !m_swapchain->WaitForPendingFrameFinalization("before xrBeginFrame"))
+  // The inline flow ends the previous frame in its pending finalization, which must finish
+  // before the next xrBeginFrame. With the pacing thread the finalization only publishes, so
+  // the pacing loop never blocks on it; the video thread waits before acquiring images instead.
+  if (m_swapchain && !IsFrameThreadActive() &&
+      !m_swapchain->WaitForPendingFrameFinalization("before xrBeginFrame"))
+  {
     return false;
+  }
 
   XrFrameBeginInfo begin_info{XR_TYPE_FRAME_BEGIN_INFO};
   {
@@ -2915,9 +3768,10 @@ XrEnvironmentBlendMode OpenXRManager::GetActiveBlendMode() const
 {
   // XR_FB_passthrough composites its own layer behind an OPAQUE projection layer, so
   // ALPHA_BLEND is only the fallback for runtimes without the extension.
-  if (g_ActiveConfig.VRPassthroughBackgroundEnabled() && !IsFBPassthroughUsable() &&
-      SupportsAlphaBlend())
+  if (g_ActiveConfig.VRPassthroughLayerActive() && !IsFBPassthroughUsable() && SupportsAlphaBlend())
+  {
     return XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND;
+  }
   return XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 }
 
@@ -3108,15 +3962,8 @@ bool OpenXRManager::EndPreparedFrameForPacingThread()
   {
     if (last_frame.is_quad)
     {
-      layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_frame.quad));
-    }
-    else if (last_frame.is_stereo_quad)
-    {
-      for (uint32_t i = 0; i < last_frame.stereo_quad_count; ++i)
-      {
-        layers.push_back(
-            reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_frame.stereo_quads[i]));
-      }
+      for (uint32_t i = 0; i < last_frame.quad_count; ++i)
+        layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&last_frame.quads[i]));
     }
     else
     {
@@ -3143,7 +3990,8 @@ bool OpenXRManager::EndFrameDetached(XrTime display_time,
                                      XrEnvironmentBlendMode environment_blend_mode,
                                      bool should_render,
                                      const std::vector<XrCompositionLayerBaseHeader*>& layers,
-                                     bool lock_graphics_queue)
+                                     bool lock_graphics_queue,
+                                     std::optional<u64> content_generation)
 {
   const bool session_focused = m_session_focused.load(std::memory_order_acquire);
 #ifdef BAIJI_STEAMVR
@@ -3154,16 +4002,36 @@ bool OpenXRManager::EndFrameDetached(XrTime display_time,
   const bool can_submit_layers = should_render && session_focused;
 #endif
   const bool passthrough_requested =
-      g_ActiveConfig.VRPassthroughBackgroundEnabled() && m_swapchain != nullptr &&
+      g_ActiveConfig.VRPassthroughLayerActive() && m_swapchain != nullptr &&
       session_focused && application_focused;
   // Keep the FB passthrough feed in sync with the Passthrough setting. Gated on a
   // registered swapchain so the controller-binding utility session never starts it.
   UpdateFBPassthrough(passthrough_requested);
 
-  // The passthrough layer composites first (behind the projection layer), replacing the
-  // black void with the camera feed wherever the projection layer's alpha is 0.
+  // The passthrough layer composites first (behind the game layers), replacing the black void
+  // with the camera feed wherever the projection layer's alpha is 0, or around the opaque flat
+  // screen quads.
+  // The in-game VR menu panel composites last, over the game. Copied under its lock: this runs
+  // on the pacing thread, the video thread or the Android submit worker.
+  XrCompositionLayerQuad menu_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  std::optional<XrCompositionLayerQuad> menu_handle;
+  std::array<XrCompositionLayerQuad, 2> menu_beams{};
+  uint32_t menu_beam_count = 0;
+  bool show_menu_layer = false;
+  {
+    std::lock_guard lock(m_menu_layer_mutex);
+    show_menu_layer = m_menu_layer_visible;
+    if (show_menu_layer)
+    {
+      menu_layer = m_menu_layer;
+      menu_handle = m_menu_handle;
+      menu_beams = m_menu_beams;
+      menu_beam_count = m_menu_beam_count;
+    }
+  }
+
   std::vector<XrCompositionLayerBaseHeader*> submit_layers;
-  submit_layers.reserve(layers.size() + 2);
+  submit_layers.reserve(layers.size() + 4 + menu_beams.size());
   if (can_submit_layers && m_fb_passthrough_running && m_fb_passthrough_layer != XR_NULL_HANDLE)
   {
     m_fb_passthrough_composition_layer = {XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
@@ -3175,6 +4043,15 @@ bool OpenXRManager::EndFrameDetached(XrTime display_time,
   }
   if (can_submit_layers)
     submit_layers.insert(submit_layers.end(), layers.begin(), layers.end());
+  if (can_submit_layers && show_menu_layer)
+  {
+    submit_layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&menu_layer));
+    if (menu_handle)
+      submit_layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&*menu_handle));
+    // The controllers' laser beams, over the panel they point at.
+    for (uint32_t i = 0; i < menu_beam_count; ++i)
+      submit_layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&menu_beams[i]));
+  }
   if (can_submit_layers && m_stop_confirmation_active.load(std::memory_order_acquire) &&
       m_swapchain != nullptr)
   {
@@ -3216,6 +4093,22 @@ bool OpenXRManager::EndFrameDetached(XrTime display_time,
     XR_CHECK(xrEndFrame(m_session, &end_info));
   }
   m_frame_begun.store(false, std::memory_order_release);
+
+  // Track which swapchain generation the compositor last received (IsSwapchainGenerationRetired).
+  if (can_submit_layers && !layers.empty())
+  {
+    const u64 generation = content_generation.value_or(m_swapchain_generation.load());
+    std::lock_guard lock(m_generation_mutex);
+    if (generation > m_last_submitted_generation)
+    {
+      m_last_submitted_generation = generation;
+      m_end_frames_with_generation = 0;
+    }
+    else if (generation == m_last_submitted_generation)
+    {
+      ++m_end_frames_with_generation;
+    }
+  }
   return true;
 }
 
@@ -3245,10 +4138,40 @@ bool OpenXRManager::LocateViews()
                           view_count, &view_count, m_views.data()));
   m_view_state_flags = view_state.viewStateFlags;
 
-  for (uint32_t i = 0; i < view_count; ++i)
+  // An untracked headset keeps its last tracked pose (TrackedViews).
+  const bool position_valid =
+      m_tracked_views.Update(m_views.data(), view_count, view_state.viewStateFlags);
+  m_eye_views = m_tracked_views.GetViews();
+  m_views_located = true;
+  ApplyAgentHeadPose();
+  ++m_pose_generation;
   {
-    m_eye_views[i].pose = m_views[i].pose;
-    m_eye_views[i].fov = m_views[i].fov;
+    std::lock_guard lock(m_input_head_pose_mutex);
+    m_input_head_pose = m_eye_views[0].pose;
+    m_input_head_center.orientation = m_eye_views[0].pose.orientation;
+    m_input_head_center.position = {
+        0.5f * (m_eye_views[0].pose.position.x + m_eye_views[1].pose.position.x),
+        0.5f * (m_eye_views[0].pose.position.y + m_eye_views[1].pose.position.y),
+        0.5f * (m_eye_views[0].pose.position.z + m_eye_views[1].pose.position.z)};
+    // Each eye relative to the left eye's orientation (the head's in the input snapshot):
+    // conjugate(q0) * qi.
+    const XrQuaternionf& q0 = m_eye_views[0].pose.orientation;
+    for (size_t i = 0; i < m_input_eye_views.size(); ++i)
+    {
+      const XrQuaternionf& q = m_eye_views[i].pose.orientation;
+      const XrFovf& fov = m_eye_views[i].fov;
+      Common::VR::OpenXREyeViewState& eye = m_input_eye_views[i];
+      eye.valid = m_tracked_views.HasOrientation() && fov.angleRight > fov.angleLeft &&
+                  fov.angleUp > fov.angleDown;
+      eye.angle_left = fov.angleLeft;
+      eye.angle_right = fov.angleRight;
+      eye.angle_up = fov.angleUp;
+      eye.angle_down = fov.angleDown;
+      eye.orientation = {q0.w * q.x - q0.x * q.w - q0.y * q.z + q0.z * q.y,
+                         q0.w * q.y + q0.x * q.z - q0.y * q.w - q0.z * q.x,
+                         q0.w * q.z - q0.x * q.y + q0.y * q.x - q0.z * q.w,
+                         q0.w * q.w + q0.x * q.x + q0.y * q.y + q0.z * q.z};
+    }
   }
 
   // Diagnostic: log raw xrLocateViews output every ~2 seconds.  We want to know if the
@@ -3294,24 +4217,27 @@ bool OpenXRManager::LocateViews()
     RecordRenderedEyeViews();
   }
 
-  if (m_recenter_requested.exchange(false, std::memory_order_acq_rel) && view_count >= 2)
+  // A recenter waits for a tracked position: the home position came from an undefined one.
+  if (position_valid && m_recenter_requested.exchange(false, std::memory_order_acq_rel))
   {
     m_home_position.x = 0.5f * (m_eye_views[0].pose.position.x + m_eye_views[1].pose.position.x);
     m_home_position.y = 0.5f * (m_eye_views[0].pose.position.y + m_eye_views[1].pose.position.y);
     m_home_position.z = 0.5f * (m_eye_views[0].pose.position.z + m_eye_views[1].pose.position.z);
     m_home_set = true;
+    ++m_recenter_generation;
+    // Re-place the flat panel in front of the newly recentered head pose (below).
     m_flat_screen_reanchor_pending.store(true, std::memory_order_release);
-    const float head_yaw = QuaternionYawDegrees(m_eye_views[0].pose.orientation);
-    INFO_LOG_FMT(OPENXR,
-                 "OpenXR: Recentered home position to ({:.4f},{:.4f},{:.4f}) head_yaw={:.2f}deg.",
-                 m_home_position.x, m_home_position.y, m_home_position.z, head_yaw);
+    INFO_LOG_FMT(OPENXR, "OpenXR: Recentered home position to ({:.4f},{:.4f},{:.4f}) head_yaw={:.2f}deg.",
+                 m_home_position.x, m_home_position.y, m_home_position.z,
+                 QuaternionYawDegrees(m_eye_views[0].pose.orientation));
   }
 
   // This runs on the video thread after m_eye_views has been refreshed. Reference-space
   // change events are polled on the XR pacing thread, so consume their re-anchor request
-  // here rather than racing the screen-pose cache from that thread.
-  RefreshFlatScreenPose();
+  // here rather than racing the panel anchor from that thread.
+  RefreshFlatScreenAnchor();
 
+  PublishAimMapping();
   return true;
 }
 
@@ -3320,139 +4246,358 @@ void OpenXRManager::RequestRecenter()
   m_recenter_requested.store(true, std::memory_order_release);
 }
 
-void OpenXRManager::RefreshFlatScreenPose()
+void OpenXRManager::SetAgentLookOffset(float yaw_deg, float pitch_deg, float roll_deg)
+{
+  m_agent_look_yaw_deg.store(yaw_deg, std::memory_order_relaxed);
+  m_agent_look_pitch_deg.store(pitch_deg, std::memory_order_relaxed);
+  m_agent_look_roll_deg.store(roll_deg, std::memory_order_relaxed);
+}
+
+std::array<float, 3> OpenXRManager::GetAgentLookOffset() const
+{
+  return {m_agent_look_yaw_deg.load(std::memory_order_relaxed),
+          m_agent_look_pitch_deg.load(std::memory_order_relaxed),
+          m_agent_look_roll_deg.load(std::memory_order_relaxed)};
+}
+
+void OpenXRManager::SetAgentPose(AgentPoseTarget target, std::optional<AgentPose> pose)
+{
+  std::lock_guard lock(m_agent_pose_mutex);
+  m_agent_poses[static_cast<size_t>(target)] = pose;
+  m_agent_poses_active.store(
+      std::ranges::any_of(m_agent_poses, [](const auto& p) { return p.has_value(); }),
+      std::memory_order_release);
+}
+
+std::optional<OpenXRManager::AgentPose> OpenXRManager::GetAgentPose(AgentPoseTarget target) const
+{
+  std::lock_guard lock(m_agent_pose_mutex);
+  return m_agent_poses[static_cast<size_t>(target)];
+}
+
+void OpenXRManager::SetAgentControls(size_t hand, std::optional<AgentControls> controls)
+{
+  std::lock_guard lock(m_agent_pose_mutex);
+  m_agent_controls[hand] = controls;
+  m_agent_controls_active.store(m_agent_controls[0].has_value() || m_agent_controls[1].has_value(),
+                                std::memory_order_release);
+}
+
+std::optional<OpenXRManager::AgentControls> OpenXRManager::GetAgentControls(size_t hand) const
+{
+  if (!m_agent_controls_active.load(std::memory_order_acquire))
+    return std::nullopt;
+  std::lock_guard lock(m_agent_pose_mutex);
+  return m_agent_controls[hand];
+}
+
+namespace
+{
+// Yaw (positive turns right, about +Y), then pitch (positive looks up, about +X), then roll:
+// Ry(-yaw) * Rx(pitch) * Rz(roll), as the look offset.
+XrQuaternionf AgentRotation(const OpenXRManager::AgentPose& pose)
+{
+  constexpr float HALF_DEG_TO_RAD = 0.5f * 0.01745329252f;
+  const float y = -pose.yaw_deg * HALF_DEG_TO_RAD;
+  const float p = pose.pitch_deg * HALF_DEG_TO_RAD;
+  const float r = pose.roll_deg * HALF_DEG_TO_RAD;
+  const XrQuaternionf yaw = {0.0f, std::sin(y), 0.0f, std::cos(y)};
+  const XrQuaternionf pitch = {std::sin(p), 0.0f, 0.0f, std::cos(p)};
+  const XrQuaternionf roll = {0.0f, 0.0f, std::sin(r), std::cos(r)};
+  return MultiplyQuaternions(MultiplyQuaternions(yaw, pitch), roll);
+}
+
+// The Lean Back Angle in radians, 0 when off. The eyes turn down by it (ComputeEyeRigsFrom), so
+// the game's forward, the virtual screen and the flat panel stand that much higher in the room.
+float LeanBackRadians()
+{
+  constexpr float DEG_TO_RAD = 0.01745329252f;
+  return g_ActiveConfig.vr_enable_lean_back_angle ? g_ActiveConfig.vr_lean_back_angle * DEG_TO_RAD :
+                                                    0.0f;
+}
+}  // namespace
+
+void OpenXRManager::ApplyAgentHeadPose()
+{
+  ApplyAgentHeadPoseTo(m_eye_views);
+}
+
+void OpenXRManager::ApplyAgentHeadPoseTo(std::array<XREyeView, 2>& views) const
+{
+  if (!m_agent_poses_active.load(std::memory_order_acquire))
+    return;
+  const std::optional<AgentPose> head = GetAgentPose(AgentPoseTarget::Head);
+  if (!head)
+    return;
+
+  // The tracked head: the eyes' centre and the left eye's orientation, or no rotation and a
+  // 64 mm IPD when nothing is tracked. The eyes keep their offsets and rotations from it.
+  const XrPosef left = views[0].pose;
+  const XrPosef right = views[1].pose;
+  const bool tracked = !IsZeroQuaternion(left.orientation);
+  const XrQuaternionf tracked_rotation =
+      tracked ? left.orientation : XrQuaternionf{0.0f, 0.0f, 0.0f, 1.0f};
+  const XrVector3f center = {0.5f * (left.position.x + right.position.x),
+                             0.5f * (left.position.y + right.position.y),
+                             0.5f * (left.position.z + right.position.z)};
+  const XrQuaternionf inverse = {-tracked_rotation.x, -tracked_rotation.y, -tracked_rotation.z,
+                                 tracked_rotation.w};
+  const XrQuaternionf rotation = AgentRotation(*head);
+  const XrVector3f home = m_home_set ? m_home_position : center;
+  const XrVector3f head_position = {home.x + head->position[0], home.y + head->position[1],
+                                    home.z + head->position[2]};
+  for (size_t eye = 0; eye < 2; ++eye)
+  {
+    XrPosef& pose = views[eye].pose;
+    const XrVector3f offset =
+        tracked ? RotateVector(inverse, {pose.position.x - center.x, pose.position.y - center.y,
+                                         pose.position.z - center.z}) :
+                  XrVector3f{eye == 0 ? -0.032f : 0.032f, 0.0f, 0.0f};
+    const XrQuaternionf eye_rotation = tracked ? MultiplyQuaternions(inverse, pose.orientation) :
+                                                 XrQuaternionf{0.0f, 0.0f, 0.0f, 1.0f};
+    const XrVector3f turned = RotateVector(rotation, offset);
+    pose.position = {head_position.x + turned.x, head_position.y + turned.y,
+                     head_position.z + turned.z};
+    pose.orientation = MultiplyQuaternions(rotation, eye_rotation);
+  }
+}
+
+std::optional<XrPosef> OpenXRManager::GetAgentHandPose(size_t hand) const
+{
+  if (!m_agent_poses_active.load(std::memory_order_acquire))
+    return std::nullopt;
+  const std::optional<AgentPose> pose =
+      GetAgentPose(hand == 0 ? AgentPoseTarget::LeftHand : AgentPoseTarget::RightHand);
+  if (!pose)
+    return std::nullopt;
+  XrPosef head;
+  {
+    std::lock_guard lock(m_input_head_pose_mutex);
+    head = m_input_head_center;
+  }
+  if (IsZeroQuaternion(head.orientation))
+    head.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+  const XrVector3f offset =
+      RotateVector(head.orientation, {pose->position[0], pose->position[1], pose->position[2]});
+  XrPosef result;
+  result.orientation = MultiplyQuaternions(head.orientation, AgentRotation(*pose));
+  result.position = {head.position.x + offset.x, head.position.y + offset.y,
+                     head.position.z + offset.z};
+  return result;
+}
+
+void OpenXRManager::ResetFlatScreenAnchor()
+{
+  std::lock_guard lock(m_flat_screen_anchor_mutex);
+  m_flat_screen_anchor.reset();
+}
+
+void OpenXRManager::RefreshFlatScreenAnchor()
 {
   const bool reanchor = m_flat_screen_reanchor_pending.exchange(false, std::memory_order_acq_rel);
-  std::lock_guard lock(m_flat_screen_pose_mutex);
-  if (!reanchor && m_flat_screen_pose_valid)
+  std::lock_guard lock(m_flat_screen_anchor_mutex);
+  if (m_flat_screen_anchor && !reanchor)
     return;
+  // Empty until xrLocateViews has produced a valid pose: tried again at the next LocateViews.
+  m_flat_screen_anchor = PanelMath::HeadYawAnchor(m_eye_views[0].pose, m_eye_views[1].pose);
+}
 
-  const float distance = g_ActiveConfig.vr_screen_distance;
+void OpenXRManager::ReanchorFlatScreen()
+{
+  m_flat_screen_reanchor_pending.store(true, std::memory_order_release);
+  RefreshFlatScreenAnchor();
+}
 
-  // A zero orientation means xrLocateViews has not produced a valid pose yet; don't cache it.
-  const XrQuaternionf& q = m_eye_views[0].pose.orientation;
-  const bool have_pose = (q.x != 0.f || q.y != 0.f || q.z != 0.f || q.w != 0.f);
-  if (!have_pose)
+XrPosef OpenXRManager::GetVirtualScreenPose() const
+{
+  // The virtual screen is centred vr_screen_distance in front of the origin of its view space,
+  // facing back (GeometryShaderManager's vr_screen). That space has its origin at the home
+  // position and the reference space's axes, without the game camera's Height and Forward, and
+  // the eyes are turned down in it by the Lean Back Angle (ComputeEyeRigsFrom): a point V of it
+  // shows at eye + Rx(lean) (V - eye_in_view), where eye_in_view is the eye relative to the home
+  // position, after a tracking mode that pins the head.
+  const std::array<XREyeView, 2> adjusted = GetTrackingAdjustedEyeViews();
+  XrVector3f eye{};
+  XrVector3f eye_in_view{};
+  for (u32 i = 0; i < 2; ++i)
   {
-    m_flat_screen_pose_valid = false;
-    return;
+    eye.x += 0.5f * m_eye_views[i].pose.position.x;
+    eye.y += 0.5f * m_eye_views[i].pose.position.y;
+    eye.z += 0.5f * m_eye_views[i].pose.position.z;
+    eye_in_view.x += 0.5f * (adjusted[i].pose.position.x - m_home_position.x);
+    eye_in_view.y += 0.5f * (adjusted[i].pose.position.y - m_home_position.y);
+    eye_in_view.z += 0.5f * (adjusted[i].pose.position.z - m_home_position.z);
   }
-
-  // Head center and yaw-only heading, so the panel sits in front of the user, upright and
-  // level (no pitch/roll), matching PPSSPP's flat-screen placement.
-  const XrVector3f& p0 = m_eye_views[0].pose.position;
-  const XrVector3f& p1 = m_eye_views[1].pose.position;
-  const XrVector3f center{0.5f * (p0.x + p1.x), 0.5f * (p0.y + p1.y), 0.5f * (p0.z + p1.z)};
-  const float yaw =
-      std::atan2(2.f * (q.x * q.z + q.w * q.y), 1.f - 2.f * (q.x * q.x + q.y * q.y));
-
-  XrPosef pose{};
-  pose.orientation = {0.f, std::sin(yaw * 0.5f), 0.f, std::cos(yaw * 0.5f)};
-  pose.position = {center.x - std::sin(yaw) * distance, center.y,
-                   center.z - std::cos(yaw) * distance};
-  m_flat_screen_pose = pose;
-  m_flat_screen_pose_valid = true;
+  const float lean = LeanBackRadians();
+  const float cos_lean = std::cos(lean), sin_lean = std::sin(lean);
+  const float to_y = -eye_in_view.y;
+  const float to_z = -g_ActiveConfig.vr_screen_distance - eye_in_view.z;
+  XrPosef pose;
+  pose.orientation = {std::sin(0.5f * lean), 0.0f, 0.0f, std::cos(0.5f * lean)};
+  pose.position = {eye.x - eye_in_view.x, eye.y + cos_lean * to_y - sin_lean * to_z,
+                   eye.z + sin_lean * to_y + cos_lean * to_z};
+  return pose;
 }
 
 XrPosef OpenXRManager::GetFlatScreenPose() const
 {
-  std::lock_guard lock(m_flat_screen_pose_mutex);
-  if (m_flat_screen_pose_valid)
-    return m_flat_screen_pose;
+  // A VR stereo session shows the frames a game composes in RAM on the panel (Presenter): they
+  // go where the virtual screen shows the game's 2D.
+  if (g_ActiveConfig.stereo_mode == StereoMode::OpenXR)
+    return GetVirtualScreenPose();
 
-  return {{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, -g_ActiveConfig.vr_screen_distance}};
+  const float distance = g_ActiveConfig.vr_screen_distance;
+
+  // Head center and yaw-only heading, so the panel sits in front of the user, upright (no roll)
+  // and level, matching PPSSPP's flat-screen placement; the Lean Back Angle raises it around the
+  // head and tilts it to face the head, as it does the virtual screen. Only the anchor is cached:
+  // the distance and the lean apply on every call so the settings change live.
+  std::lock_guard lock(m_flat_screen_anchor_mutex);
+  // A world-origin panel until the video thread has anchored it.
+  if (!m_flat_screen_anchor)
+    return {{0.f, 0.f, 0.f, 1.f}, {0.f, 0.f, -distance}};
+  return PanelMath::PoseInFront(*m_flat_screen_anchor, distance, 0.0f, LeanBackRadians());
 }
 
-bool OpenXRManager::SubmitFlatQuadFrame(XrSwapchain swapchain, uint32_t width, uint32_t height)
+std::optional<XrPosef> OpenXRManager::GetAnchoredFlatScreenPose(float distance,
+                                                                float lean_back) const
 {
-  if (swapchain == XR_NULL_HANDLE || width == 0 || height == 0)
-    return IsFrameThreadActive() ? true : EndFrame({});
-
-  const float height_m = g_ActiveConfig.vr_screen_size;
-  const float configured_aspect = m_flat_screen_aspect.load(std::memory_order_relaxed);
-  const float aspect = configured_aspect > 0.f ? configured_aspect :
-                                                 static_cast<float>(width) / height;
-
-  m_flat_quad_layer = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-  m_flat_quad_layer.layerFlags = 0;
-  m_flat_quad_layer.space = m_reference_space;
-  m_flat_quad_layer.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-  m_flat_quad_layer.pose = GetFlatScreenPose();
-  m_flat_quad_layer.size = {height_m * aspect, height_m};
-  m_flat_quad_layer.subImage.swapchain = swapchain;
-  m_flat_quad_layer.subImage.imageArrayIndex = 0;
-  m_flat_quad_layer.subImage.imageRect.offset = {0, 0};
-  m_flat_quad_layer.subImage.imageRect.extent = {static_cast<int32_t>(width),
-                                                 static_cast<int32_t>(height)};
-
-  if (IsFrameThreadActive())
-  {
-    PublishQuadFrame(m_flat_quad_layer);
-    return true;
-  }
-
-  const std::vector<XrCompositionLayerBaseHeader*> layers = {
-      reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_flat_quad_layer)};
-  return EndFrame(layers);
+  std::lock_guard lock(m_flat_screen_anchor_mutex);
+  if (!m_flat_screen_anchor)
+    return std::nullopt;
+  return PanelMath::PoseInFront(*m_flat_screen_anchor, distance, 0.0f, lean_back);
 }
 
-bool OpenXRManager::SubmitStereoQuadFrame(std::array<XrSwapchain, 2> swapchains, uint32_t width,
-                                          uint32_t height)
+void OpenXRManager::SetFlatScreenAspect(float aspect)
 {
-  if (swapchains[0] == XR_NULL_HANDLE || swapchains[1] == XR_NULL_HANDLE || width == 0 ||
-      height == 0)
-  {
+  const float previous = m_flat_screen_aspect.exchange(aspect, std::memory_order_relaxed);
+  if (std::abs(previous - aspect) > 0.005f)
+    INFO_LOG_FMT(OPENXR, "OpenXR: Flat screen aspect ratio {:.3f} (was {:.3f}).", aspect, previous);
+}
+
+bool OpenXRManager::SubmitFlatQuadFrame(const FlatQuadSource& left,
+                                        const std::optional<FlatQuadSource>& right)
+{
+  const auto valid = [](const FlatQuadSource& source) {
+    return source.swapchain != XR_NULL_HANDLE && source.width != 0 && source.height != 0;
+  };
+  // Nothing to show until the panel images of the current swapchain generation were rendered
+  // once (session start, or a switch from VR stereo): with the pacing thread the last content
+  // stays up, the legacy flow ends the frame empty.
+  if (!valid(left) || m_flat_rendered_generation != m_swapchain_generation.load())
     return IsFrameThreadActive() ? true : EndFrame({});
-  }
+  // A right image that can't be shown leaves a single quad both eyes see.
+  const bool stereo = right.has_value() && valid(*right);
 
   const float height_m = g_ActiveConfig.vr_screen_size;
-  const float configured_aspect = m_flat_screen_aspect.load(std::memory_order_relaxed);
-  const float aspect = configured_aspect > 0.f ? configured_aspect :
-                                                 static_cast<float>(width) / height;
+  const float panel_aspect = m_flat_screen_aspect.load(std::memory_order_relaxed);
+  const float aspect =
+      panel_aspect > 0.f ? panel_aspect : static_cast<float>(left.width) / left.height;
   const XrPosef pose = GetFlatScreenPose();
 
-  std::array<XrCompositionLayerQuad, 2> quad_layers{};
-  for (uint32_t eye = 0; eye < 2; ++eye)
+  const auto build_quad = [&](XrCompositionLayerQuad* quad, const FlatQuadSource& source,
+                              XrEyeVisibility eye_visibility) {
+    *quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+    quad->layerFlags = 0;
+    quad->space = m_reference_space;
+    quad->eyeVisibility = eye_visibility;
+    quad->pose = pose;
+    quad->size = {height_m * aspect, height_m};
+    quad->subImage.swapchain = source.swapchain;
+    quad->subImage.imageArrayIndex = 0;
+    quad->subImage.imageRect.offset = {0, 0};
+    quad->subImage.imageRect.extent = {static_cast<int32_t>(source.width),
+                                       static_cast<int32_t>(source.height)};
+  };
+
+  uint32_t quad_count = 1;
+  if (stereo)
   {
-    quad_layers[eye] = {XR_TYPE_COMPOSITION_LAYER_QUAD};
-    quad_layers[eye].layerFlags = 0;
-    quad_layers[eye].space = m_reference_space;
-    quad_layers[eye].eyeVisibility =
-        eye == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
-    quad_layers[eye].pose = pose;
-    quad_layers[eye].size = {height_m * aspect, height_m};
-    quad_layers[eye].subImage.swapchain = swapchains[eye];
-    quad_layers[eye].subImage.imageArrayIndex = 0;
-    quad_layers[eye].subImage.imageRect.offset = {0, 0};
-    quad_layers[eye].subImage.imageRect.extent = {static_cast<int32_t>(width),
-                                                  static_cast<int32_t>(height)};
+    // Same pose and size for both eyes: the picture's own parallax (Dolphin's stereoscopy)
+    // gives the depth inside the panel.
+    build_quad(&m_flat_quad_layers[0], left, XR_EYE_VISIBILITY_LEFT);
+    build_quad(&m_flat_quad_layers[1], *right, XR_EYE_VISIBILITY_RIGHT);
+    quad_count = 2;
+  }
+  else
+  {
+    build_quad(&m_flat_quad_layers[0], left, XR_EYE_VISIBILITY_BOTH);
   }
 
   if (IsFrameThreadActive())
   {
-    PublishStereoQuadFrame(quad_layers);
+    PublishQuadFrame(m_flat_quad_layers, quad_count);
     return true;
   }
 
-  const std::vector<XrCompositionLayerBaseHeader*> layers = {
-      reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad_layers[0]),
-      reinterpret_cast<XrCompositionLayerBaseHeader*>(&quad_layers[1])};
+  std::vector<XrCompositionLayerBaseHeader*> layers;
+  for (uint32_t i = 0; i < quad_count; ++i)
+    layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&m_flat_quad_layers[i]));
   return EndFrame(layers);
 }
 
-bool IOpenXRSwapchain::SubmitFlatFrame()
+bool IOpenXRSwapchain::AcquireExtraSwapchainImage(XrSwapchain swapchain, uint32_t* out_index,
+                                                  const char* what)
+{
+  if (swapchain == XR_NULL_HANDLE)
+    return false;
+
+  XrSwapchainImageAcquireInfo acquire_info{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+  XrResult result = XR_SUCCESS;
+  {
+    auto queue_lock = AcquireGraphicsQueueLock();
+    result = xrAcquireSwapchainImage(swapchain, &acquire_info, out_index);
+  }
+  if (XR_FAILED(result))
+  {
+    ERROR_LOG_FMT(OPENXR, "OpenXR: xrAcquireSwapchainImage failed for {} ({}).", what,
+                  static_cast<int>(result));
+    return false;
+  }
+
+  XrSwapchainImageWaitInfo wait_info{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+  wait_info.timeout = XR_INFINITE_DURATION;
+  result = xrWaitSwapchainImage(swapchain, &wait_info);
+  if (XR_FAILED(result))
+  {
+    ERROR_LOG_FMT(OPENXR, "OpenXR: xrWaitSwapchainImage failed for {} ({}).", what,
+                  static_cast<int>(result));
+    ReleaseExtraSwapchainImage(swapchain, what);
+    return false;
+  }
+  return true;
+}
+
+bool IOpenXRSwapchain::ReleaseExtraSwapchainImage(XrSwapchain swapchain, const char* what)
+{
+  XrSwapchainImageReleaseInfo release_info{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+  XrResult result = XR_SUCCESS;
+  {
+    auto queue_lock = AcquireGraphicsQueueLock();
+    result = xrReleaseSwapchainImage(swapchain, &release_info);
+  }
+  if (XR_FAILED(result))
+  {
+    WARN_LOG_FMT(OPENXR, "OpenXR: xrReleaseSwapchainImage failed for {} ({}).", what,
+                 static_cast<int>(result));
+    return false;
+  }
+  return true;
+}
+
+bool IOpenXRSwapchain::SubmitFlatFrame(bool stereo)
 {
   if (!g_openxr)
     return false;
-  return g_openxr->SubmitFlatQuadFrame(GetFlatSwapchain(), GetEyeWidth(), GetEyeHeight());
+  std::optional<FlatQuadSource> right;
+  if (stereo)
+    right = GetFlatQuadSource(1);
+  return g_openxr->SubmitFlatQuadFrame(GetFlatQuadSource(0), right);
 }
 
 bool IOpenXRSwapchain::SubmitStereoFlatFrame()
 {
-  if (!g_openxr)
-    return false;
-  return g_openxr->SubmitStereoQuadFrame({GetEyeSwapchainHandle(0), GetEyeSwapchainHandle(1)},
-                                         GetEyeWidth(), GetEyeHeight());
+  return IOpenXRSwapchain::SubmitFlatFrame(/*stereo=*/true);
 }
 
 void OpenXRManager::RecordRenderedEyeViews()
@@ -3566,41 +4711,55 @@ void OpenXRManager::EnsureHomePositionFromCurrentViews() const
 std::array<XREyeView, 2> OpenXRManager::GetTrackingAdjustedEyeViews() const
 {
   EnsureHomePositionFromCurrentViews();
+  return AdjustViewsForTracking(m_eye_views, g_ActiveConfig.vr_tracking_mode, m_home_position);
+}
 
-  std::array<XREyeView, 2> eye_views = m_eye_views;
-  if (g_ActiveConfig.vr_tracking_mode == OpenXRTrackingMode::Full6DoF)
+std::array<XREyeView, 2>
+OpenXRManager::AdjustViewsForTracking(const std::array<XREyeView, 2>& views,
+                                      OpenXRTrackingMode mode, const XrVector3f& home_position)
+{
+  std::array<XREyeView, 2> eye_views = views;
+  if (mode == OpenXRTrackingMode::Full6DoF)
     return eye_views;
 
-  const float center_x = 0.5f * (m_eye_views[0].pose.position.x + m_eye_views[1].pose.position.x);
-  const float center_y = 0.5f * (m_eye_views[0].pose.position.y + m_eye_views[1].pose.position.y);
-  const float center_z = 0.5f * (m_eye_views[0].pose.position.z + m_eye_views[1].pose.position.z);
+  const float center_x = 0.5f * (views[0].pose.position.x + views[1].pose.position.x);
+  const float center_y = 0.5f * (views[0].pose.position.y + views[1].pose.position.y);
+  const float center_z = 0.5f * (views[0].pose.position.z + views[1].pose.position.z);
 
-  if (g_ActiveConfig.vr_tracking_mode == OpenXRTrackingMode::Rotation3DoF)
+  if (mode == OpenXRTrackingMode::Rotation3DoF)
   {
     for (uint32_t eye = 0; eye < 2; ++eye)
     {
-      eye_views[eye].pose.position.x =
-          m_home_position.x + (m_eye_views[eye].pose.position.x - center_x);
-      eye_views[eye].pose.position.y =
-          m_home_position.y + (m_eye_views[eye].pose.position.y - center_y);
-      eye_views[eye].pose.position.z =
-          m_home_position.z + (m_eye_views[eye].pose.position.z - center_z);
+      eye_views[eye].pose.position.x = home_position.x + (views[eye].pose.position.x - center_x);
+      eye_views[eye].pose.position.y = home_position.y + (views[eye].pose.position.y - center_y);
+      eye_views[eye].pose.position.z = home_position.z + (views[eye].pose.position.z - center_z);
     }
     return eye_views;
   }
 
-  const float dx = m_eye_views[1].pose.position.x - m_eye_views[0].pose.position.x;
-  const float dy = m_eye_views[1].pose.position.y - m_eye_views[0].pose.position.y;
-  const float dz = m_eye_views[1].pose.position.z - m_eye_views[0].pose.position.z;
+  const float dx = views[1].pose.position.x - views[0].pose.position.x;
+  const float dy = views[1].pose.position.y - views[0].pose.position.y;
+  const float dz = views[1].pose.position.z - views[0].pose.position.z;
   const float half_ipd = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
 
   eye_views[0].pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
   eye_views[1].pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
-  eye_views[0].pose.position = {m_home_position.x - half_ipd, m_home_position.y,
-                                m_home_position.z};
-  eye_views[1].pose.position = {m_home_position.x + half_ipd, m_home_position.y,
-                                m_home_position.z};
+  eye_views[0].pose.position = {home_position.x - half_ipd, home_position.y, home_position.z};
+  eye_views[1].pose.position = {home_position.x + half_ipd, home_position.y, home_position.z};
   return eye_views;
+}
+
+OpenXRManager::ReplayViews
+OpenXRManager::PrepareReplayViews(const std::array<XREyeView, 2>& raw) const
+{
+  ReplayViews views;
+  std::array<XREyeView, 2> located = raw;
+  ApplyAgentHeadPoseTo(located);
+  views.rendered =
+      AdjustViewsForTracking(located, g_ActiveConfig.vr_tracking_mode, m_home_position);
+  views.submitted =
+      g_ActiveConfig.vr_tracking_mode == OpenXRTrackingMode::None ? located : views.rendered;
+  return views;
 }
 
 namespace
@@ -3661,9 +4820,31 @@ float OpenXRManager::GetEffectiveUnitsPerMeter() const
 
 void OpenXRManager::CommitCameraAnchorFrame()
 {
+  // The input thread maps the controllers by the anchor this commits.
+  Common::ScopeGuard publish{[this] { PublishAimMapping(); }};
   // Frames the last target survives without a matching draw before the camera
   // glides back to the default position (rides out transient culling).
   constexpr int HOLD_FRAMES = 15;
+
+  // The bone hide lasts the frame it was latched for.
+  m_camera_anchor_hide.hide_radius = 0.0f;
+  // The frame was drawn from a VR patch's anchor, already latched as the current one: it wins
+  // over an anchor draw of the same frame, and there is nothing to blend.
+  if (m_camera_anchor_from_source)
+  {
+    m_camera_anchor_from_source = false;
+    m_camera_anchor_pending_valid = false;
+    return;
+  }
+
+  // No anchor draw this frame and the camera back at rest (the end state of a return glide):
+  // nothing to blend.
+  if (!m_camera_anchor_pending_valid && !m_camera_anchor_has_target &&
+      !m_camera_anchor_rotation_active && m_camera_anchor_upm <= 0.0f &&
+      m_camera_anchor_position == std::array<float, 3>{})
+  {
+    return;
+  }
 
   if (m_camera_anchor_pending_valid)
   {
@@ -3743,6 +4924,124 @@ void OpenXRManager::CommitCameraAnchorFrame()
     if (!rotation_active)
       m_camera_anchor_rotation = CAMERA_ANCHOR_IDENTITY;
   }
+
+  // An engaged or gliding anchor moves the game-camera rig every frame.
+  if (IsCameraAnchorEngaged())
+    ++m_pose_generation;
+}
+
+// The frame pair recorded before the command being decoded (CameraAnchorMath::FramePairs), read
+// from the ring in the game's memory. Video thread.
+static std::optional<CameraAnchorMath::FramePair>
+FramePairOfThisFrame(const CameraAnchorMath::FramePairs& pairs)
+{
+  auto& system = Core::System::GetInstance();
+  const u32 entries = std::min(pairs.entries, CameraAnchorMath::MAX_FRAME_PAIRS);
+  const u8* ring = system.GetMemory().GetPointerForRange(
+      pairs.ring_address, entries * CameraAnchorMath::FRAME_PAIR_SIZE);
+  if (!ring || entries == 0)
+    return std::nullopt;
+  std::array<CameraAnchorMath::FramePair, CameraAnchorMath::MAX_FRAME_PAIRS> decoded;
+  size_t count = 0;
+  for (u32 e = 0; e < entries; ++e)
+  {
+    std::array<u32, CameraAnchorMath::FRAME_PAIR_WORDS> words;
+    for (u32 w = 0; w < words.size(); ++w)
+      words[w] = Common::swap32(ring + e * CameraAnchorMath::FRAME_PAIR_SIZE + w * 4);
+    if (const auto pair = CameraAnchorMath::DecodeFramePair(words))
+      decoded[count++] = *pair;
+  }
+  const auto& fifo = system.GetCommandProcessor().GetFifo();
+  const u32 base = fifo.CPBase.load(std::memory_order_acquire);
+  const u32 end = fifo.CPEnd.load(std::memory_order_acquire);
+  if (end <= base)
+    return std::nullopt;
+  const u32 size = end - base + 32;
+  // The GPU thread copies the FIFO ahead of decoding it.
+  const u32 pending =
+      static_cast<u32>(std::min<size_t>(system.GetFifo().GetVideoBufferPendingBytes(), size));
+  const u32 copied = (fifo.CPReadPointer.load(std::memory_order_acquire) - base) % size;
+  const u32 decode = (copied + size - pending) % size;
+  const u32 unread =
+      std::min(fifo.CPReadWriteDistance.load(std::memory_order_acquire), size - pending) + pending;
+  const std::optional<size_t> pick =
+      CameraAnchorMath::PickFramePair(std::span(decoded.data(), count), base, size, decode, unread);
+  if (!pick)
+    return std::nullopt;
+  return decoded[*pick];
+}
+
+void OpenXRManager::LatchCameraAnchorSource()
+{
+  Common::ScopeGuard publish{[this] { PublishAimMapping(); }};
+  // The anchor published before this frame's commands, not the newest: with dual core the CPU
+  // thread may already have published the next field's.
+  int newer = 0;
+  std::optional<CameraAnchorMath::FramePairs> pairs;
+  std::optional<CameraAnchorMath::Anchor> anchor = CameraAnchorSource::GetAt(
+      Core::System::GetInstance().GetCommandProcessor().GetFifoBytesRead(), &newer, &pairs);
+  // Then onto the camera this frame is drawn with, when the patch records the frames' pairs.
+  if (anchor && pairs)
+  {
+    const std::optional<CameraAnchorMath::FramePair> pair = FramePairOfThisFrame(*pairs);
+    if (pair && (pair->view != pairs->view || pair->root != pairs->root))
+    {
+      if (const auto rebased = CameraAnchorMath::RebaseAnchor(*anchor, pairs->view, pairs->root,
+                                                              pair->view, pair->root))
+      {
+        anchor = rebased;
+        ++m_camera_anchor_latches_rebased;
+      }
+    }
+  }
+  ++m_camera_anchor_latches;
+  if (newer > 0)
+    ++m_camera_anchor_latches_behind;
+  if (m_camera_anchor_latches >= 600)
+  {
+    DEBUG_LOG_FMT(OPENXR,
+                  "CameraAnchor: {} of {} frames drawn after the next field's anchor, {} moved "
+                  "onto their own frame's camera",
+                  m_camera_anchor_latches_behind, m_camera_anchor_latches,
+                  m_camera_anchor_latches_rebased);
+    m_camera_anchor_latches = 0;
+    m_camera_anchor_latches_behind = 0;
+    m_camera_anchor_latches_rebased = 0;
+  }
+  // The same gate as an anchor draw's capture: without it the camera glides home.
+  if (!anchor || !g_ActiveConfig.vr_enable_camera_anchor || g_ActiveConfig.VRPanelMode())
+    return;
+
+  m_camera_anchor_target = anchor->position;
+  m_camera_anchor_target_rotation = anchor->rotation;
+  if (!OrthonormalizeAnchorRotation(m_camera_anchor_target_rotation))
+    m_camera_anchor_target_rotation = CAMERA_ANCHOR_IDENTITY;
+  m_camera_anchor_target_upm = anchor->units_per_meter > 0.0f ? anchor->units_per_meter : 0.0f;
+  m_camera_anchor_has_target = true;
+  m_camera_anchor_missing_frames = 0;
+  // Applied as is: the patch smoothed it in world space, and a blend here, in the game camera's
+  // view space, would lag behind the game camera's turns (the world would sway with them).
+  m_camera_anchor_position = m_camera_anchor_target;
+  m_camera_anchor_rotation = m_camera_anchor_target_rotation;
+  m_camera_anchor_upm = m_camera_anchor_target_upm;
+  m_camera_anchor_rotation_active = false;
+  for (size_t i = 0; i < 9; ++i)
+  {
+    if (std::abs(m_camera_anchor_rotation[i] - CAMERA_ANCHOR_IDENTITY[i]) > 1e-4f)
+    {
+      m_camera_anchor_rotation_active = true;
+      break;
+    }
+  }
+  m_camera_anchor_from_source = true;
+  m_camera_anchor_hide = *anchor;
+  ++m_pose_generation;
+}
+
+bool OpenXRManager::IsCameraAnchorEngaged() const
+{
+  return m_camera_anchor_has_target || m_camera_anchor_rotation_active ||
+         m_camera_anchor_upm > 0.0f || m_camera_anchor_position != std::array<float, 3>{};
 }
 
 bool OpenXRManager::GetControllerAnchorViewPose(int hand, float units_per_meter,
@@ -3768,7 +5067,7 @@ bool OpenXRManager::GetControllerAnchorViewPose(int hand, float units_per_meter,
   const Common::VR::OpenXRInputSnapshot snapshot = Common::VR::OpenXRInputState::GetSnapshot();
   const Common::VR::OpenXRPoseState& aim = snapshot.controllers[hand].aim_pose;
   std::array<float, 9> rot{};
-  if (!MapAimPoseToGameView(aim, units_per_meter, out_position, &rot))
+  if (!MapAimPoseToGameView(CaptureAimMapping(), aim, units_per_meter, out_position, &rot))
     return false;
   if (out_rotation)
     *out_rotation = rot;
@@ -3783,68 +5082,155 @@ bool OpenXRManager::GetControllerAnchorViewPose(int hand, float units_per_meter,
   return true;
 }
 
-bool OpenXRManager::MapAimPoseToGameView(const Common::VR::OpenXRPoseState& aim,
-                                         float units_per_meter,
-                                         std::array<float, 3>* out_position,
-                                         std::array<float, 9>* out_rotation) const
+OpenXRManager::AimMapping OpenXRManager::CaptureAimMapping() const
 {
-  if (!aim.valid || !out_position)
-    return false;
+  AimMapping mapping;
+  mapping.valid = m_views_located;
+  // GetTrackingAdjustedEyeViews first: it may set the home position the rig snapshot reads.
+  const std::array<XREyeView, 2> adjusted = GetTrackingAdjustedEyeViews();
+  const auto center = [](const std::array<XREyeView, 2>& views) {
+    const XrVector3f& left = views[0].pose.position;
+    const XrVector3f& right = views[1].pose.position;
+    return XrVector3f{0.5f * (left.x + right.x), 0.5f * (left.y + right.y),
+                      0.5f * (left.z + right.z)};
+  };
+  mapping.raw_center = center(m_eye_views);
+  mapping.adjusted_center = center(adjusted);
+  mapping.rig = CaptureRigSnapshot();
+  mapping.units_per_meter = GetEffectiveUnitsPerMeter();
+  mapping.flat_screen = g_ActiveConfig.VRPanelMode();
+  mapping.tracking_none = g_ActiveConfig.vr_tracking_mode == OpenXRTrackingMode::None;
+  mapping.camera_height =
+      g_ActiveConfig.vr_enable_camera_height ? g_ActiveConfig.vr_camera_height : 0.0f;
+  mapping.camera_forward =
+      g_ActiveConfig.vr_enable_camera_forward ? g_ActiveConfig.vr_camera_forward : 0.0f;
+  mapping.lean_back = LeanBackRadians();
+  mapping.screen_distance = g_ActiveConfig.vr_screen_distance;
+  mapping.screen_size = g_ActiveConfig.vr_screen_size;
+  return mapping;
+}
 
+void OpenXRManager::PublishAimMapping()
+{
+  const AimMapping mapping = CaptureAimMapping();
+  std::lock_guard lock(m_aim_mapping_mutex);
+  m_published_aim_mapping = mapping;
+}
+
+OpenXRManager::AimMapping OpenXRManager::GetPublishedAimMapping() const
+{
+  std::lock_guard lock(m_aim_mapping_mutex);
+  return m_published_aim_mapping;
+}
+
+XrPosef OpenXRManager::RigAimPose(const AimMapping& mapping, const Common::VR::OpenXRPoseState& aim,
+                                  bool apply_game_camera)
+{
   // Tracking-mode adjustment via the eye-center delta: adjusted_center + (raw − raw_center)
   // reproduces GetTrackingAdjustedEyeViews() for every tracking mode without duplicating
   // its switch (exact identity in Full6DoF) and keeps the hand attached to a pinned head
   // in the 3DoF/no-tracking modes.
-  const std::array<XREyeView, 2> adjusted = GetTrackingAdjustedEyeViews();
-  const float raw_cx = 0.5f * (m_eye_views[0].pose.position.x + m_eye_views[1].pose.position.x);
-  const float raw_cy = 0.5f * (m_eye_views[0].pose.position.y + m_eye_views[1].pose.position.y);
-  const float raw_cz = 0.5f * (m_eye_views[0].pose.position.z + m_eye_views[1].pose.position.z);
-  const float adj_cx = 0.5f * (adjusted[0].pose.position.x + adjusted[1].pose.position.x);
-  const float adj_cy = 0.5f * (adjusted[0].pose.position.y + adjusted[1].pose.position.y);
-  const float adj_cz = 0.5f * (adjusted[0].pose.position.z + adjusted[1].pose.position.z);
-  const float cx = adj_cx + (aim.position[0] - raw_cx);
-  const float cy = adj_cy + (aim.position[1] - raw_cy);
-  const float cz = adj_cz + (aim.position[2] - raw_cz);
+  XrVector3f offset = {aim.position[0] - mapping.raw_center.x,
+                       aim.position[1] - mapping.raw_center.y,
+                       aim.position[2] - mapping.raw_center.z};
+  XrQuaternionf orientation = {aim.orientation[0], aim.orientation[1], aim.orientation[2],
+                               aim.orientation[3]};
+  const float lean_back = mapping.lean_back;
+  if (lean_back != 0.0f)
+  {
+    // The Lean Back Angle turns the eyes down about X (ComputeEyeRigsFrom): the hand turns with
+    // them around the eyes' centre, so that it stays where it is seen.
+    const XrQuaternionf turn = {std::sin(-0.5f * lean_back), 0.0f, 0.0f,
+                                std::cos(-0.5f * lean_back)};
+    offset = RotateVector(turn, offset);
+    orientation = MultiplyQuaternions(turn, orientation);
+  }
+  XrPosef pose;
+  pose.orientation = orientation;
+  pose.position = {mapping.adjusted_center.x + offset.x - mapping.rig.home_position.x,
+                   mapping.adjusted_center.y + offset.y - mapping.rig.home_position.y,
+                   mapping.adjusted_center.z + offset.z - mapping.rig.home_position.z};
+  if (apply_game_camera)
+  {
+    pose.position.y += mapping.camera_height;
+    pose.position.z -= mapping.camera_forward;
+  }
+  return pose;
+}
+
+void OpenXRManager::ComputeRigPose(const AimMapping& mapping,
+                                   const Common::VR::OpenXRPoseState& aim,
+                                   Common::VR::OpenXRPoseState* out_pose)
+{
+  *out_pose = {};
+  if (!aim.valid || !mapping.valid || mapping.flat_screen)
+    return;
+  const XrPosef pose = RigAimPose(mapping, aim, true);
+  out_pose->valid = true;
+  out_pose->position = {pose.position.x, pose.position.y, pose.position.z};
+  out_pose->orientation = {pose.orientation.x, pose.orientation.y, pose.orientation.z,
+                           pose.orientation.w};
+}
+
+bool OpenXRManager::MapAimPoseToGameView(const AimMapping& mapping,
+                                         const Common::VR::OpenXRPoseState& aim,
+                                         float units_per_meter, std::array<float, 3>* out_position,
+                                         std::array<float, 9>* out_rotation,
+                                         bool remove_camera_pitch, bool apply_camera_anchor) const
+{
+  if (!aim.valid || !mapping.valid || !out_position)
+    return false;
+  const bool anchor_rotation = apply_camera_anchor && mapping.rig.anchor_rotation_active;
 
   // Replay of the GetEyeProjectionRows eye-position chain (home offset, camera
-  // height/forward, anchor rotation, anchor position) with the controller substituted
-  // for the eye. Any divergence between the two shows up as the element swimming
+  // height/forward, lean back, anchor rotation, anchor position) with the controller
+  // substituted for the eye. Any divergence between the two shows up as the element swimming
   // against the hand under head motion — keep them in lockstep.
   const float s = std::max(units_per_meter, 0.0001f);
-  float px = (cx - m_home_position.x) * s;
-  float py = (cy - m_home_position.y) * s;
-  float pz = (cz - m_home_position.z) * s;
-  if (g_ActiveConfig.vr_enable_camera_height)
-    py += g_ActiveConfig.vr_camera_height * s;
-  if (g_ActiveConfig.vr_enable_camera_forward)
-    pz += -g_ActiveConfig.vr_camera_forward * s;
-  if (m_camera_anchor_rotation_active)
+  const XrPosef rig = RigAimPose(mapping, aim, apply_camera_anchor);
+  float px = rig.position.x * s;
+  float py = rig.position.y * s;
+  float pz = rig.position.z * s;
+  if (anchor_rotation)
   {
-    const std::array<float, 9>& A = m_camera_anchor_rotation;
+    const std::array<float, 9>& A = mapping.rig.anchor_rotation;
     const float rx = px, ry = py, rz = pz;
     px = A[0] * rx + A[1] * ry + A[2] * rz;
     py = A[3] * rx + A[4] * ry + A[5] * rz;
     pz = A[6] * rx + A[7] * ry + A[8] * rz;
   }
-  px += m_camera_anchor_position[0];
-  py += m_camera_anchor_position[1];
-  pz += m_camera_anchor_position[2];
+  // The game camera's pitch, as in ComputeEyeRigs.
+  const float camera_pitch =
+      remove_camera_pitch ? m_game_camera_pitch.load(std::memory_order_relaxed) : 0.0f;
+  const float pitch_cos = std::cos(camera_pitch), pitch_sin = std::sin(camera_pitch);
+  if (camera_pitch != 0.0f)
+  {
+    const float ry = py, rz = pz;
+    py = pitch_cos * ry + pitch_sin * rz;
+    pz = -pitch_sin * ry + pitch_cos * rz;
+  }
+  if (apply_camera_anchor)
+  {
+    px += mapping.rig.anchor_position[0];
+    py += mapping.rig.anchor_position[1];
+    pz += mapping.rig.anchor_position[2];
+  }
 
   // Controller orientation in view space. Standard quaternion-to-matrix, columns =
-  // controller-local axes in reference space (X right, Y up, -Z the aim direction);
+  // controller-local axes in rig space (X right, Y up, -Z the aim direction);
   // directions carry over to view space unchanged — validated by the position path —
   // and the camera-anchor rig rotation applies exactly as it does to the eye offsets.
-  const float qx = aim.orientation[0], qy = aim.orientation[1];
-  const float qz = aim.orientation[2], qw = aim.orientation[3];
+  const float qx = rig.orientation.x, qy = rig.orientation.y;
+  const float qz = rig.orientation.z, qw = rig.orientation.w;
   const float x2 = 2.0f * qx * qx, y2 = 2.0f * qy * qy, z2 = 2.0f * qz * qz;
   const float xy = 2.0f * qx * qy, xz = 2.0f * qx * qz, yz = 2.0f * qy * qz;
   const float wx = 2.0f * qw * qx, wy = 2.0f * qw * qy, wz = 2.0f * qw * qz;
   std::array<float, 9> rot = {1.0f - y2 - z2, xy - wz,        xz + wy,
                               xy + wz,        1.0f - x2 - z2, yz - wx,
                               xz - wy,        yz + wx,        1.0f - x2 - y2};
-  if (m_camera_anchor_rotation_active)
+  if (anchor_rotation)
   {
-    const std::array<float, 9>& A = m_camera_anchor_rotation;
+    const std::array<float, 9>& A = mapping.rig.anchor_rotation;
     const std::array<float, 9> c = rot;
     for (int r = 0; r < 3; ++r)
     {
@@ -3855,6 +5241,15 @@ bool OpenXRManager::MapAimPoseToGameView(const Common::VR::OpenXRPoseState& aim,
       }
     }
   }
+  if (camera_pitch != 0.0f)
+  {
+    for (int col = 0; col < 3; ++col)
+    {
+      const float r1 = rot[3 + col], r2 = rot[6 + col];
+      rot[3 + col] = pitch_cos * r1 + pitch_sin * r2;
+      rot[6 + col] = -pitch_sin * r1 + pitch_cos * r2;
+    }
+  }
 
   *out_position = {px, py, pz};
   if (out_rotation)
@@ -3862,62 +5257,135 @@ bool OpenXRManager::MapAimPoseToGameView(const Common::VR::OpenXRPoseState& aim,
   return true;
 }
 
-void OpenXRManager::ComputeVirtualScreenHit(const Common::VR::OpenXRPoseState& aim,
+void OpenXRManager::ComputeViewPose(const AimMapping& mapping,
+                                    const Common::VR::OpenXRPoseState& aim,
+                                    Common::VR::OpenXRPoseState* out_pose,
+                                    bool remove_camera_pitch) const
+{
+  *out_pose = {};
+  if (!aim.valid || !mapping.valid || mapping.flat_screen)
+    return;
+  const float upm = std::max(mapping.units_per_meter, 0.0001f);
+  std::array<float, 3> position{};
+  std::array<float, 9> m{};
+  if (!MapAimPoseToGameView(mapping, aim, upm, &position, &m, remove_camera_pitch))
+    return;
+
+  // Rotation matrix (columns = controller axes in view space) to a quaternion.
+  float x, y, z, w;
+  const float trace = m[0] + m[4] + m[8];
+  if (trace > 0.0f)
+  {
+    const float s = 0.5f / std::sqrt(trace + 1.0f);
+    w = 0.25f / s;
+    x = (m[7] - m[5]) * s;
+    y = (m[2] - m[6]) * s;
+    z = (m[3] - m[1]) * s;
+  }
+  else if (m[0] > m[4] && m[0] > m[8])
+  {
+    const float s = 2.0f * std::sqrt(1.0f + m[0] - m[4] - m[8]);
+    w = (m[7] - m[5]) / s;
+    x = 0.25f * s;
+    y = (m[1] + m[3]) / s;
+    z = (m[2] + m[6]) / s;
+  }
+  else if (m[4] > m[8])
+  {
+    const float s = 2.0f * std::sqrt(1.0f + m[4] - m[0] - m[8]);
+    w = (m[2] - m[6]) / s;
+    x = (m[1] + m[3]) / s;
+    y = 0.25f * s;
+    z = (m[5] + m[7]) / s;
+  }
+  else
+  {
+    const float s = 2.0f * std::sqrt(1.0f + m[8] - m[0] - m[4]);
+    w = (m[3] - m[1]) / s;
+    x = (m[2] + m[6]) / s;
+    y = (m[5] + m[7]) / s;
+    z = 0.25f * s;
+  }
+  const float length = std::sqrt(x * x + y * y + z * z + w * w);
+  if (!std::isfinite(length) || length < 1e-6f)
+    return;
+  out_pose->valid = true;
+  out_pose->position = {position[0] / upm, position[1] / upm, position[2] / upm};
+  out_pose->orientation = {x / length, y / length, z / length, w / length};
+}
+
+void OpenXRManager::LatchGameCameraPitch()
+{
+  float pitch = 0.0f;
+  const std::optional<u32> address = CameraPitch::GetSource();
+  if (address && !g_ActiveConfig.VRPanelMode() && (*address & 3) == 0)
+  {
+    // Checked first: the memory manager raises an alert for an address outside the RAM.
+    const Memory::MemoryManager& memory = Core::System::GetInstance().GetMemory();
+    const u32 physical = *address & 0x3FFFFFFF;
+    const bool in_mem1 = physical + 4 <= memory.GetRamSizeReal();
+    const bool in_mem2 = memory.GetExRamSizeReal() != 0 && (physical >> 28) == 1 &&
+                         (physical & 0x0FFFFFFF) + 4 <= memory.GetExRamSizeReal();
+    if (in_mem1 || in_mem2)
+    {
+      if (const u8* bytes = memory.GetPointerForRange(*address, 4))
+      {
+        u32 word;
+        std::memcpy(&word, bytes, sizeof(word));
+        const float sine = std::bit_cast<float>(Common::swap32(word));
+        if (std::isfinite(sine) && std::abs(sine) <= 1.0f)
+          pitch = std::asin(sine);
+      }
+    }
+  }
+  m_game_camera_pitch.store(pitch, std::memory_order_relaxed);
+}
+
+float OpenXRManager::GetGameCameraPitch() const
+{
+  return m_game_camera_pitch.load(std::memory_order_relaxed);
+}
+
+void OpenXRManager::ComputeVirtualScreenHit(const AimMapping& mapping,
+                                            const Common::VR::OpenXRPoseState& aim,
                                             Common::VR::OpenXRScreenHit* out_hit) const
 {
   *out_hit = {};
-  if (!aim.valid)
+  if (!aim.valid || !mapping.valid)
     return;
 
-  if (g_ActiveConfig.vr_flat_screen)
+  if (mapping.flat_screen)
   {
-    // Flat panel: a world-locked quad in reference space (meters), yaw-only orientation.
-    // Bring the aim ray into quad-local space (quad plane is z=0, +z toward the viewer).
-    const XrPosef quad = GetFlatScreenPose();
-    const float yaw = 2.0f * std::atan2(quad.orientation.y, quad.orientation.w);
-    const float cy = std::cos(yaw), sy = std::sin(yaw);
-    const auto to_quad_local = [&](float x, float y, float z) -> std::array<float, 3> {
-      // Inverse yaw rotation about Y.
-      return {cy * x - sy * z, y, sy * x + cy * z};
-    };
-
-    const std::array<float, 3> p = to_quad_local(aim.position[0] - quad.position.x,
-                                                 aim.position[1] - quad.position.y,
-                                                 aim.position[2] - quad.position.z);
-    // Aim forward = orientation * (0,0,-1).
-    const float qx = aim.orientation[0], qy = aim.orientation[1];
-    const float qz = aim.orientation[2], qw = aim.orientation[3];
-    const float fx = -(2.0f * (qx * qz + qw * qy));
-    const float fy = -(2.0f * (qy * qz - qw * qx));
-    const float fz = -(1.0f - 2.0f * (qx * qx + qy * qy));
-    const std::array<float, 3> d = to_quad_local(fx, fy, fz);
-
-    if (std::abs(d[2]) < 1e-6f)
+    // Flat panel: a world-locked quad in reference space (meters), heading and lean only.
+    const std::optional<XrPosef> quad =
+        GetAnchoredFlatScreenPose(mapping.screen_distance, mapping.lean_back);
+    if (!quad)
       return;
-    const float t = -p[2] / d[2];
-    if (t <= 0.0f)
+    const std::optional<PanelMath::QuadHit> hit =
+        PanelMath::IntersectRayQuad(PanelMath::ToXrPose(aim), *quad);
+    if (!hit)
       return;
 
-    const float half_h = std::max(g_ActiveConfig.vr_screen_size * 0.5f, 1e-4f);
-    const float configured_aspect = m_flat_screen_aspect.load(std::memory_order_relaxed);
-    const float aspect = configured_aspect > 0.0f ? configured_aspect : (16.0f / 9.0f);
+    const float half_h = std::max(mapping.screen_size * 0.5f, 1e-4f);
+    const float panel_aspect = m_flat_screen_aspect.load(std::memory_order_relaxed);
+    const float aspect = panel_aspect > 0.0f ? panel_aspect : (16.0f / 9.0f);
     const float half_w = half_h * aspect;
     out_hit->valid = true;
-    out_hit->u = (p[0] + t * d[0]) / half_w;
-    out_hit->v = (p[1] + t * d[1]) / half_h;
+    out_hit->u = hit->x / half_w;
+    out_hit->v = hit->y / half_h;
     // Perpendicular distance, not ray length: rotating the controller must not change
     // the emulated sensor-bar distance (ray length grows toward the screen corners).
-    out_hit->distance_m = p[2];
+    out_hit->distance_m = hit->plane_distance;
     return;
   }
 
   // Immersive mode: the ortho virtual screen lives in game view space at z = -distance,
   // extents {half_h * 16/9, half_h} (see GeometryShaderManager's cvr_screen constants).
   // Map the aim pose through the same chain the eye takes so the hit matches what is drawn.
-  const float upm = std::max(GetEffectiveUnitsPerMeter(), 0.0001f);
+  const float upm = std::max(mapping.units_per_meter, 0.0001f);
   std::array<float, 3> pos{};
   std::array<float, 9> rot{};
-  if (!MapAimPoseToGameView(aim, upm, &pos, &rot))
+  if (!MapAimPoseToGameView(mapping, aim, upm, &pos, &rot, true, false))
     return;
 
   // Aim forward in view space = -third column of the rotation.
@@ -3925,8 +5393,8 @@ void OpenXRManager::ComputeVirtualScreenHit(const Common::VR::OpenXRPoseState& a
   if (std::abs(dz) < 1e-6f)
     return;
 
-  const float dist = upm * g_ActiveConfig.vr_screen_distance;
-  const float half_h = std::max(upm * g_ActiveConfig.vr_screen_size * 0.5f, 1e-4f);
+  const float dist = upm * mapping.screen_distance;
+  const float half_h = std::max(upm * mapping.screen_size * 0.5f, 1e-4f);
   const float half_w = half_h * (16.0f / 9.0f);
 
   const float t = (-dist - pos[2]) / dz;
@@ -3938,6 +5406,24 @@ void OpenXRManager::ComputeVirtualScreenHit(const Common::VR::OpenXRPoseState& a
   out_hit->v = (pos[1] + t * dy) / half_h;
   // Perpendicular distance to the screen plane (see the flat-mode note above).
   out_hit->distance_m = (pos[2] + dist) / upm;
+}
+
+std::array<float, 3> OpenXRManager::ComputeScreenUp(const AimMapping& mapping) const
+{
+  if (mapping.flat_screen)
+  {
+    // The flat panel is raised around its anchor by the Lean Back Angle, facing the anchor.
+    const std::optional<XrPosef> quad =
+        GetAnchoredFlatScreenPose(mapping.screen_distance, mapping.lean_back);
+    if (!quad)
+      return {0.0f, 1.0f, 0.0f};
+    const XrVector3f up = RotateVector(quad->orientation, {0.0f, 1.0f, 0.0f});
+    return {up.x, up.y, up.z};
+  }
+  // The eye rows of the virtual screen are turned down about X by the Lean Back Angle and by the
+  // game camera's pitch (ComputeEyeRigsFrom), which raises the screen by as much.
+  const float pitch = mapping.lean_back + m_game_camera_pitch.load(std::memory_order_relaxed);
+  return {0.0f, std::cos(pitch), std::sin(pitch)};
 }
 
 void OpenXRManager::InvalidateControllerAnchorCache()
@@ -3961,17 +5447,34 @@ void OpenXRManager::GetTrackedEyeProjectionRows(
   GetEyeProjectionRowsImpl(units_per_meter, false, out_proj_rows, out_z_rows);
 }
 
-void OpenXRManager::GetEyeProjectionRowsImpl(
-    float units_per_meter, bool apply_game_camera,
-    std::array<std::array<float, 4>, 4>& out_proj_rows,
-    std::array<std::array<float, 4>, 2>& out_z_rows) const
+std::array<OpenXRManager::EyeRig, 2> OpenXRManager::ComputeEyeRigs(float units_per_meter,
+                                                                   bool apply_game_camera) const
+{
+  // GetTrackingAdjustedEyeViews first: it may set the home position the snapshot reads.
+  const std::array<XREyeView, 2> eye_views = GetTrackingAdjustedEyeViews();
+  return ComputeEyeRigsFrom(eye_views, CaptureRigSnapshot(), units_per_meter, apply_game_camera);
+}
+
+OpenXRManager::RigSnapshot OpenXRManager::CaptureRigSnapshot() const
+{
+  RigSnapshot rig;
+  rig.home_position = m_home_position;
+  rig.camera_pitch = m_game_camera_pitch.load(std::memory_order_relaxed);
+  rig.anchor_rotation_active = m_camera_anchor_rotation_active;
+  rig.anchor_rotation = m_camera_anchor_rotation;
+  rig.anchor_position = m_camera_anchor_position;
+  return rig;
+}
+
+std::array<OpenXRManager::EyeRig, 2>
+OpenXRManager::ComputeEyeRigsFrom(const std::array<XREyeView, 2>& eye_views, const RigSnapshot& rig,
+                                  float units_per_meter, bool apply_game_camera) const
 {
   const float s = std::max(units_per_meter, 0.0001f);
   constexpr float DEG_TO_RAD = 0.01745329252f;
-  const float lean_back_rad =
-      apply_game_camera && g_ActiveConfig.vr_enable_lean_back_angle ?
-          g_ActiveConfig.vr_lean_back_angle * DEG_TO_RAD :
-          0.0f;
+  // The Lean Back Angle turns the eyes down for both rows, the game camera's and the virtual
+  // screen's: a reclined player sees the screen and the HUD with the scene.
+  const float lean_back_rad = LeanBackRadians();
   // Positive UI values should move the camera forward.
   // In this projection path, decreasing eye-space Z corresponds to moving forward.
   const float camera_forward_units =
@@ -3984,20 +5487,52 @@ void OpenXRManager::GetEyeProjectionRowsImpl(
           g_ActiveConfig.vr_camera_height * s :
           0.0f;
 
-  const std::array<XREyeView, 2> eye_views = GetTrackingAdjustedEyeViews();
-  const float eye_center_x =
-      0.5f * (eye_views[0].pose.position.x + eye_views[1].pose.position.x);
-  const float eye_center_y =
-      0.5f * (eye_views[0].pose.position.y + eye_views[1].pose.position.y);
-  const float eye_center_z =
-      0.5f * (eye_views[0].pose.position.z + eye_views[1].pose.position.z);
-  const float eye_offset_scale = s * g_ActiveConfig.vr_stereo_separation;
+  const float camera_pitch = rig.camera_pitch;
+  const float pitch_cos = std::cos(camera_pitch), pitch_sin = std::sin(camera_pitch);
 
+  // Agent look offset (SetAgentLookOffset): L = Ry(-yaw) * Rx(pitch) * Rz(roll), applied like a
+  // turn of the rig around the head: it rotates the eye axes (L*R) and the head-relative eye
+  // offsets, not the fixed camera offsets, so the view pivots around the camera. It turns the
+  // tracked rig too, like a real head turn: the virtual screen stays in place in the room, so it
+  // moves in the eye images, while head-locked draws do not.
+  std::array<float, 9> look{};
+  bool look_offset = false;
+  {
+    const float yaw = m_agent_look_yaw_deg.load(std::memory_order_relaxed) * DEG_TO_RAD;
+    const float pitch = m_agent_look_pitch_deg.load(std::memory_order_relaxed) * DEG_TO_RAD;
+    const float roll = m_agent_look_roll_deg.load(std::memory_order_relaxed) * DEG_TO_RAD;
+    look_offset = yaw != 0.0f || pitch != 0.0f || roll != 0.0f;
+    if (look_offset)
+    {
+      const float cy = std::cos(-yaw), sy = std::sin(-yaw);
+      const float cp = std::cos(pitch), sp = std::sin(pitch);
+      const float cr = std::cos(roll), sr = std::sin(roll);
+      // Ry * Rx
+      const std::array<float, 9> yx = {cy, sy * sp, sy * cp, 0.0f, cp, -sp, -sy, cy * sp, cy * cp};
+      // (Ry * Rx) * Rz
+      look = {yx[0] * cr + yx[1] * sr, -yx[0] * sr + yx[1] * cr, yx[2],
+              yx[3] * cr + yx[4] * sr, -yx[3] * sr + yx[4] * cr, yx[5],
+              yx[6] * cr + yx[7] * sr, -yx[6] * sr + yx[7] * cr, yx[8]};
+    }
+  }
+
+  // Stereo Separation scales only each eye's offset from the head center: head translation and
+  // world scale stay unchanged.
+  const float separation = g_ActiveConfig.vr_stereo_separation;
+  const XrVector3f& left_pos = eye_views[0].pose.position;
+  const XrVector3f& right_pos = eye_views[1].pose.position;
+  const XrVector3f eye_center = {0.5f * (left_pos.x + right_pos.x),
+                                 0.5f * (left_pos.y + right_pos.y),
+                                 0.5f * (left_pos.z + right_pos.z)};
+
+  std::array<EyeRig, 2> rigs{};
   for (uint32_t eye = 0; eye < 2; ++eye)
   {
-    const XrFovf& fov = eye_views[eye].fov;
     const XrQuaternionf& q_xr = eye_views[eye].pose.orientation;
-    const XrVector3f& eye_pos_xr = eye_views[eye].pose.position;
+    const XrVector3f& tracked_pos = eye_views[eye].pose.position;
+    const XrVector3f eye_pos_xr = {eye_center.x + (tracked_pos.x - eye_center.x) * separation,
+                                   eye_center.y + (tracked_pos.y - eye_center.y) * separation,
+                                   eye_center.z + (tracked_pos.z - eye_center.z) * separation};
     XrQuaternionf q = {-q_xr.x, -q_xr.y, -q_xr.z, q_xr.w};
     if (lean_back_rad != 0.0f)
     {
@@ -4030,9 +5565,24 @@ void OpenXRManager::GetEyeProjectionRowsImpl(
     // So combined_row = R * proj_col  (NOT R^T * proj_col — that would be wrong).
 
     // R matrix elements (row, col)
-    const float r00 = 1.0f - y2 - z2, r01 = xy + wz, r02 = xz - wy;
-    const float r10 = xy - wz, r11 = 1.0f - x2 - z2, r12 = yz + wx;
-    const float r20 = xz + wy, r21 = yz - wx, r22 = 1.0f - x2 - y2;
+    float r00 = 1.0f - y2 - z2, r01 = xy + wz, r02 = xz - wy;
+    float r10 = xy - wz, r11 = 1.0f - x2 - z2, r12 = yz + wx;
+    float r20 = xz + wy, r21 = yz - wx, r22 = 1.0f - x2 - y2;
+    if (look_offset)
+    {
+      const float t00 = r00, t01 = r01, t02 = r02;
+      const float t10 = r10, t11 = r11, t12 = r12;
+      const float t20 = r20, t21 = r21, t22 = r22;
+      r00 = look[0] * t00 + look[1] * t10 + look[2] * t20;
+      r01 = look[0] * t01 + look[1] * t11 + look[2] * t21;
+      r02 = look[0] * t02 + look[1] * t12 + look[2] * t22;
+      r10 = look[3] * t00 + look[4] * t10 + look[5] * t20;
+      r11 = look[3] * t01 + look[4] * t11 + look[5] * t21;
+      r12 = look[3] * t02 + look[4] * t12 + look[5] * t22;
+      r20 = look[6] * t00 + look[7] * t10 + look[8] * t20;
+      r21 = look[6] * t01 + look[7] * t11 + look[8] * t21;
+      r22 = look[6] * t02 + look[7] * t12 + look[8] * t22;
+    }
 
     // Camera anchor rotation: attach the camera rig to the anchor element's frame.
     // A's columns are the rig axes in view space, so the full eye-local -> view
@@ -4041,9 +5591,9 @@ void OpenXRManager::GetEyeProjectionRowsImpl(
     float m00 = r00, m01 = r01, m02 = r02;
     float m10 = r10, m11 = r11, m12 = r12;
     float m20 = r20, m21 = r21, m22 = r22;
-    if (apply_game_camera && m_camera_anchor_rotation_active)
+    if (apply_game_camera && rig.anchor_rotation_active)
     {
-      const std::array<float, 9>& A = m_camera_anchor_rotation;
+      const std::array<float, 9>& A = rig.anchor_rotation;
       m00 = A[0] * r00 + A[1] * r10 + A[2] * r20;
       m01 = A[0] * r01 + A[1] * r11 + A[2] * r21;
       m02 = A[0] * r02 + A[1] * r12 + A[2] * r22;
@@ -4055,11 +5605,105 @@ void OpenXRManager::GetEyeProjectionRowsImpl(
       m22 = A[6] * r02 + A[7] * r12 + A[8] * r22;
     }
 
+    // Eye position relative to home, in game units.
+    // Includes both IPD offset (per-eye) and head positional tracking (shared).
+    float ex = (eye_pos_xr.x - rig.home_position.x) * s;
+    float ey = (eye_pos_xr.y - rig.home_position.y) * s;
+    float ez = (eye_pos_xr.z - rig.home_position.z) * s;
+    if (look_offset)
+    {
+      const float rx = ex, ry = ey, rz = ez;
+      ex = look[0] * rx + look[1] * ry + look[2] * rz;
+      ey = look[3] * rx + look[4] * ry + look[5] * rz;
+      ez = look[6] * rx + look[7] * ry + look[8] * rz;
+    }
+    if (camera_height_units != 0.0f)
+      ey += camera_height_units;
+    if (camera_forward_units != 0.0f)
+    {
+      // Apply a fixed camera-space forward offset without coupling it to current
+      // head orientation. This keeps head tracking anchored like freelook offsets.
+      ez += camera_forward_units;
+    }
+    if (apply_game_camera && rig.anchor_rotation_active)
+    {
+      // The offsets above are rig-space; rotate them into view space so IPD, room
+      // tracking and the fixed camera offsets stay aligned with the turned rig.
+      const std::array<float, 9>& A = rig.anchor_rotation;
+      const float rx = ex, ry = ey, rz = ez;
+      ex = A[0] * rx + A[1] * ry + A[2] * rz;
+      ey = A[3] * rx + A[4] * ry + A[5] * rz;
+      ez = A[6] * rx + A[7] * ry + A[8] * rz;
+    }
+    // The game camera's pitch (LatchGameCameraPitch): its view space is the level one turned up
+    // by the pitch, so the rig, expressed in it, turns down by as much: C = Rx(-pitch). The
+    // world then stays where the head looks. It applies to the virtual-screen rows too
+    // (apply_game_camera false): the screen and the Wii pointer turn with the game camera.
+    if (camera_pitch != 0.0f)
+    {
+      const float t10 = m10, t11 = m11, t12 = m12;
+      m10 = pitch_cos * t10 + pitch_sin * m20;
+      m11 = pitch_cos * t11 + pitch_sin * m21;
+      m12 = pitch_cos * t12 + pitch_sin * m22;
+      m20 = -pitch_sin * t10 + pitch_cos * m20;
+      m21 = -pitch_sin * t11 + pitch_cos * m21;
+      m22 = -pitch_sin * t12 + pitch_cos * m22;
+      const float ry = ey, rz = ez;
+      ey = pitch_cos * ry + pitch_sin * rz;
+      ez = -pitch_sin * ry + pitch_cos * rz;
+    }
+    // Camera anchor: committed element position, already in game units and game view
+    // space (see CommitCameraAnchorFrame). Zero when no anchor override is active;
+    // capture is gated on the enable toggle, so disabling glides the camera home.
+    if (apply_game_camera)
+    {
+      ex += rig.anchor_position[0];
+      ey += rig.anchor_position[1];
+      ez += rig.anchor_position[2];
+    }
+
+    rigs[eye].m = {{{m00, m01, m02}, {m10, m11, m12}, {m20, m21, m22}}};
+    rigs[eye].e = {ex, ey, ez};
+    rigs[eye].fov = eye_views[eye].fov;
+  }
+  return rigs;
+}
+
+void OpenXRManager::GetEyeProjectionRowsImpl(float units_per_meter, bool apply_game_camera,
+                                             std::array<std::array<float, 4>, 4>& out_proj_rows,
+                                             std::array<std::array<float, 4>, 2>& out_z_rows) const
+{
+  ProjectionRowsFromRigs(ComputeEyeRigs(units_per_meter, apply_game_camera), out_proj_rows,
+                         out_z_rows);
+}
+
+void OpenXRManager::GetReplayEyeProjectionRows(
+    const std::array<XREyeView, 2>& rendered, const RigSnapshot& rig, float units_per_meter,
+    bool apply_game_camera, std::array<std::array<float, 4>, 4>& out_proj_rows,
+    std::array<std::array<float, 4>, 2>& out_z_rows) const
+{
+  ProjectionRowsFromRigs(ComputeEyeRigsFrom(rendered, rig, units_per_meter, apply_game_camera),
+                         out_proj_rows, out_z_rows);
+}
+
+void OpenXRManager::ProjectionRowsFromRigs(const std::array<EyeRig, 2>& rigs,
+                                           std::array<std::array<float, 4>, 4>& out_proj_rows,
+                                           std::array<std::array<float, 4>, 2>& out_z_rows)
+{
+  for (uint32_t eye = 0; eye < 2; ++eye)
+  {
+    const EyeRig& rig = rigs[eye];
+    const XrFovf& fov = rig.fov;
+    const float m00 = rig.m[0][0], m01 = rig.m[0][1], m02 = rig.m[0][2];
+    const float m10 = rig.m[1][0], m11 = rig.m[1][1], m12 = rig.m[1][2];
+    const float m20 = rig.m[2][0], m21 = rig.m[2][1], m22 = rig.m[2][2];
+    const float ex = rig.e[0], ey = rig.e[1], ez = rig.e[2];
+
     // --- Asymmetric projection from FOV tangent angles ---
-    const float tanL = tanf(fov.angleLeft);   // negative
+    const float tanL = tanf(fov.angleLeft);       // negative
     const float tanR_val = tanf(fov.angleRight);  // positive
-    const float tanU = tanf(fov.angleUp);     // positive
-    const float tanD = tanf(fov.angleDown);   // negative
+    const float tanU = tanf(fov.angleUp);         // positive
+    const float tanD = tanf(fov.angleDown);       // negative
 
     const float inv_w = 1.0f / (tanR_val - tanL);
     const float inv_h = 1.0f / (tanU - tanD);
@@ -4083,42 +5727,6 @@ void OpenXRManager::GetEyeProjectionRowsImpl(
     const float c1y = m11 * p1y + m12 * p1z;
     const float c1z = m21 * p1y + m22 * p1z;
 
-    // Keep head translation and world scale unchanged while independently scaling only the
-    // per-eye offset around the head center.
-    float ex = (eye_center_x - m_home_position.x) * s +
-               (eye_pos_xr.x - eye_center_x) * eye_offset_scale;
-    float ey = (eye_center_y - m_home_position.y) * s +
-               (eye_pos_xr.y - eye_center_y) * eye_offset_scale;
-    float ez = (eye_center_z - m_home_position.z) * s +
-               (eye_pos_xr.z - eye_center_z) * eye_offset_scale;
-    if (camera_height_units != 0.0f)
-      ey += camera_height_units;
-    if (camera_forward_units != 0.0f)
-    {
-      // Apply a fixed camera-space forward offset without coupling it to current
-      // head orientation. This keeps head tracking anchored like freelook offsets.
-      ez += camera_forward_units;
-    }
-    if (apply_game_camera && m_camera_anchor_rotation_active)
-    {
-      // The offsets above are rig-space; rotate them into view space so IPD, room
-      // tracking and the fixed camera offsets stay aligned with the turned rig.
-      const std::array<float, 9>& A = m_camera_anchor_rotation;
-      const float rx = ex, ry = ey, rz = ez;
-      ex = A[0] * rx + A[1] * ry + A[2] * rz;
-      ey = A[3] * rx + A[4] * ry + A[5] * rz;
-      ez = A[6] * rx + A[7] * ry + A[8] * rz;
-    }
-    // Camera anchor: committed element position, already in game units and game view
-    // space (see CommitCameraAnchorFrame). Zero when no anchor override is active;
-    // capture is gated on the enable toggle, so disabling glides the camera home.
-    if (apply_game_camera)
-    {
-      ex += m_camera_anchor_position[0];
-      ey += m_camera_anchor_position[1];
-      ez += m_camera_anchor_position[2];
-    }
-
     // W component: -dot(combined_xyz, eye_pos) using the ROTATED projection rows.
     // This gives the correct full view transform: P · R^T · (viewPos - eye_pos).
     const float c0w = -(c0x * ex + c0y * ey + c0z * ez);
@@ -4132,8 +5740,90 @@ void OpenXRManager::GetEyeProjectionRowsImpl(
     // (A*R)_col2 = {m02, m12, m22}
     const float zw = -(m02 * ex + m12 * ey + m22 * ez);
     out_z_rows[eye] = {m02, m12, m22, zw};
-
   }
+}
+
+bool OpenXRManager::GetHeadCullProjection(float units_per_meter,
+                                          std::array<std::array<float, 4>, 4>& out_rows) const
+{
+  const XrQuaternionf& q0 = m_eye_views[0].pose.orientation;
+  if (q0.x == 0.0f && q0.y == 0.0f && q0.z == 0.0f && q0.w == 0.0f)
+    return false;  // No located pose yet.
+
+  const std::array<EyeRig, 2> rigs = ComputeEyeRigs(units_per_meter, true);
+
+  // Reference frame: the left eye's axes in view space (the eye looks down -Z).
+  const auto column = [](const EyeRig& rig, int c) {
+    return std::array<float, 3>{rig.m[0][c], rig.m[1][c], rig.m[2][c]};
+  };
+  const auto dot = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  };
+  const std::array<float, 3> right = column(rigs[0], 0);
+  const std::array<float, 3> up = column(rigs[0], 1);
+  const std::array<float, 3> back = column(rigs[0], 2);
+
+  // Widest corner direction of either eye's frustum, as tangents in the reference frame.
+  // Canted displays and both eyes' FOVs are covered this way.
+  float tan_x = 0.0f;
+  float tan_y = 0.0f;
+  for (const EyeRig& rig : rigs)
+  {
+    const float tan_l = std::tan(rig.fov.angleLeft);
+    const float tan_r = std::tan(rig.fov.angleRight);
+    const float tan_d = std::tan(rig.fov.angleDown);
+    const float tan_u = std::tan(rig.fov.angleUp);
+    for (const float lx : {tan_l, tan_r})
+    {
+      for (const float ly : {tan_d, tan_u})
+      {
+        // Corner direction (lx, ly, -1) in eye-local space, rotated into view space.
+        const std::array<float, 3> dir = {rig.m[0][0] * lx + rig.m[0][1] * ly - rig.m[0][2],
+                                          rig.m[1][0] * lx + rig.m[1][1] * ly - rig.m[1][2],
+                                          rig.m[2][0] * lx + rig.m[2][1] * ly - rig.m[2][2]};
+        const float forward = -dot(back, dir);
+        if (forward < 0.01f)
+          return false;
+        tan_x = std::max(tan_x, std::abs(dot(right, dir)) / forward);
+        tan_y = std::max(tan_y, std::abs(dot(up, dir)) / forward);
+      }
+    }
+  }
+
+  // About two degrees of margin on every side. Views wider than that allows (very wide FOV
+  // headsets) get no culling rather than a cone narrower than what is displayed.
+  constexpr float MARGIN_RAD = 2.0f * 0.01745329252f;
+  constexpr float MAX_HALF_ANGLE_RAD = 85.0f * 0.01745329252f;
+  const float half_angle_x = std::atan(tan_x) + MARGIN_RAD;
+  const float half_angle_y = std::atan(tan_y) + MARGIN_RAD;
+  if (half_angle_x > MAX_HALF_ANGLE_RAD || half_angle_y > MAX_HALF_ANGLE_RAD)
+    return false;
+  tan_x = std::tan(half_angle_x);
+  tan_y = std::tan(half_angle_y);
+
+  // Apex: the midpoint between the eyes, pulled back along the view direction until both
+  // eye positions are inside the pyramid. Each eye's frustum is then contained in it too.
+  const std::array<float, 3> mid = {0.5f * (rigs[0].e[0] + rigs[1].e[0]),
+                                    0.5f * (rigs[0].e[1] + rigs[1].e[1]),
+                                    0.5f * (rigs[0].e[2] + rigs[1].e[2])};
+  float pull_back = 0.0f;
+  for (const EyeRig& rig : rigs)
+  {
+    const std::array<float, 3> offset = {rig.e[0] - mid[0], rig.e[1] - mid[1], rig.e[2] - mid[2]};
+    const float forward = -dot(back, offset);
+    pull_back = std::max(pull_back, std::abs(dot(right, offset)) / tan_x - forward);
+    pull_back = std::max(pull_back, std::abs(dot(up, offset)) / tan_y - forward);
+  }
+  const std::array<float, 3> apex = {mid[0] + pull_back * back[0], mid[1] + pull_back * back[1],
+                                     mid[2] + pull_back * back[2]};
+
+  // x = right.(v - apex) / tan_x, y = up.(v - apex) / tan_y, w = -back.(v - apex). CPUCull only
+  // tests x and y against w; z just mirrors w.
+  out_rows[0] = {right[0] / tan_x, right[1] / tan_x, right[2] / tan_x, -dot(right, apex) / tan_x};
+  out_rows[1] = {up[0] / tan_y, up[1] / tan_y, up[2] / tan_y, -dot(up, apex) / tan_y};
+  out_rows[3] = {-back[0], -back[1], -back[2], dot(back, apex)};
+  out_rows[2] = out_rows[3];
+  return true;
 }
 
 void OpenXRManager::GetRawEyeProjectionRows(

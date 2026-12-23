@@ -84,6 +84,29 @@ VkSurfaceKHR SwapChain::CreateVulkanSurface(VkInstance instance, const WindowSys
   }
 #endif
 
+#if defined(VK_USE_PLATFORM_WAYLAND_KHR)
+  if (wsi.type == WindowSystemType::Wayland)
+  {
+    VkWaylandSurfaceCreateInfoKHR surface_create_info = {
+        VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,  // VkStructureType                sType
+        nullptr,                                            // const void*                    pNext
+        0,                                                  // VkWaylandSurfaceCreateFlagsKHR flags
+        static_cast<wl_display*>(wsi.display_connection),   // struct wl_display*             display
+        static_cast<wl_surface*>(wsi.render_surface)        // struct wl_surface*             surface
+    };
+
+    VkSurfaceKHR surface;
+    VkResult res = vkCreateWaylandSurfaceKHR(instance, &surface_create_info, nullptr, &surface);
+    if (res != VK_SUCCESS)
+    {
+      LOG_VULKAN_ERROR(res, "vkCreateWaylandSurfaceKHR failed: ");
+      return VK_NULL_HANDLE;
+    }
+
+    return surface;
+  }
+#endif
+
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
   if (wsi.type == WindowSystemType::Android)
   {
@@ -294,13 +317,32 @@ bool SwapChain::CreateSwapChain()
   if (surface_capabilities.maxImageCount > 0)
     image_count = std::min(image_count, surface_capabilities.maxImageCount);
 
+  const char* const present_mode_name =
+      m_present_mode == VK_PRESENT_MODE_FIFO_KHR      ? "FIFO" :
+      m_present_mode == VK_PRESENT_MODE_MAILBOX_KHR   ? "mailbox" :
+      m_present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" :
+                                                        "other";
+  INFO_LOG_FMT(VIDEO, "Vulkan swap chain: present mode {} ({}), V-Sync {}, {} images",
+               present_mode_name, static_cast<int>(m_present_mode), m_vsync_enabled ? "on" : "off",
+               image_count);
+
   // Determine the dimensions of the swap chain. Values of -1 indicate the size we specify here
   // determines window size?
   VkExtent2D size = surface_capabilities.currentExtent;
   if (size.width == UINT32_MAX)
   {
-    size.width = std::max(g_presenter->GetBackbufferWidth(), 1);
-    size.height = std::max(g_presenter->GetBackbufferHeight(), 1);
+    // Wayland: the surface has no size of its own, it takes the swap chain's. The presenter does
+    // not exist yet when the first swap chain is made.
+    const auto [host_width, host_height] = VideoCommon::Presenter::GetHostSurfaceSize();
+    if (host_width > 0 && host_height > 0)
+    {
+      size = {static_cast<u32>(host_width), static_cast<u32>(host_height)};
+    }
+    else
+    {
+      size.width = g_presenter ? std::max(g_presenter->GetBackbufferWidth(), 1) : 640;
+      size.height = g_presenter ? std::max(g_presenter->GetBackbufferHeight(), 1) : 480;
+    }
   }
   size.width = std::clamp(size.width, surface_capabilities.minImageExtent.width,
                           surface_capabilities.maxImageExtent.width);
@@ -502,6 +544,9 @@ VkResult SwapChain::AcquireNextImage()
 
 bool SwapChain::ResizeSwapChain()
 {
+  if (!HasSurface())
+    return false;
+
   DestroySwapChainImages();
   if (!CreateSwapChain() || !SetupSwapChainImages())
   {
@@ -514,6 +559,9 @@ bool SwapChain::ResizeSwapChain()
 
 bool SwapChain::RecreateSwapChain()
 {
+  if (!HasSurface())
+    return false;
+
   DestroySwapChainImages();
   DestroySwapChain();
   if (!CreateSwapChain() || !SetupSwapChainImages())
@@ -608,6 +656,15 @@ bool SwapChain::RecreateSurface(void* native_handle)
     return false;
 
   return true;
+}
+
+void SwapChain::ReleaseSurface()
+{
+  DestroySwapChainImages();
+  DestroySwapChain();
+  DestroySurface();
+  m_wsi.render_surface = nullptr;
+  m_current_swap_chain_image_is_valid = false;
 }
 
 void SwapChain::DestroySurface()

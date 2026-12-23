@@ -31,6 +31,7 @@ class CodeWidget;
 class DiscordHandler;
 class DragEnterEvent;
 class FreeLookWindow;
+class GameCount;
 class GameList;
 class GBATASInputWindow;
 class GCTASInputWindow;
@@ -54,6 +55,8 @@ class ThreadWidget;
 class ToolBar;
 class WatchWidget;
 class WiiTASInputWindow;
+class WiimoteMotionTesterWindow;
+class IssueReportWindow;
 class WiiSpeakWindow;
 class LogitechMicWindow;
 struct WindowSystemInfo;
@@ -110,6 +113,12 @@ private:
   bool RequestStopFromEmulation();
   bool RequestStopInternal(bool from_emulation);
   void ForceStop();
+#ifdef ENABLE_VR
+  // The agent server's stop_game and quit_dolphin: nobody would answer the confirmation. `force`
+  // skips the Wii's power button shutdown, which a game that hangs never finishes.
+  void StopForAgent(bool force);
+  void QuitForAgent(bool force);
+#endif
   void Reset();
   void FrameAdvance();
   void StateLoad();
@@ -175,6 +184,11 @@ private:
   void ShowGraphicsWindow();
   void ShowVRWindow();
   void ShowFreeLookWindow();
+  void ShowWiimoteMotionTester();
+  // Tools > Issue Report. capture: report the frame shown now (the hotkey).
+  void CreateIssueReportWindow();
+  void ShowIssueReport(bool capture);
+  void RecordIssue();
   void ShowAboutDialog();
   void ShowHotkeyDialog();
   void ShowNetPlaySetupDialog();
@@ -244,11 +258,15 @@ private:
   MenuBar* m_menu_bar;
   SearchBar* m_search_bar;
   GameList* m_game_list;
+  GameCount* m_game_count;
   RenderWidget* m_render_widget = nullptr;
   bool m_rendering_to_main;
   bool m_stop_confirm_showing = false;
   bool m_stop_requested = false;
   bool m_exit_requested = false;
+#ifdef ENABLE_VR
+  bool m_stop_without_confirmation = false;
+#endif
   bool m_fullscreen_requested = false;
   bool m_is_screensaver_inhibited = false;
   u32 m_state_slot = 1;
@@ -264,6 +282,8 @@ private:
   LogitechMicWindow* m_logitech_mic_window = nullptr;
   MappingWindow* m_hotkey_window = nullptr;
   FreeLookWindow* m_freelook_window = nullptr;
+  WiimoteMotionTesterWindow* m_wiimote_motion_tester = nullptr;
+  IssueReportWindow* m_issue_report = nullptr;
 
   HotkeyScheduler* m_hotkey_scheduler;
   NetPlayDialog* m_netplay_dialog;

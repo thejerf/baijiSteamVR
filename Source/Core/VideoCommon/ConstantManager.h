@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 
 #include "Common/CommonTypes.h"
 
@@ -33,7 +34,8 @@ struct alignas(16) PixelShaderConstants
   float4 zslope;
   std::array<float, 2> efbscale;  // .xy
 
-  // Constants from here onwards are only used in ubershaders, other than pack2.
+  // Constants from here onwards are mainly used in ubershaders. Specialized shaders also use
+  // pack2 and konst.
   u32 genmode;                  // .z
   u32 alphaTest;                // .w
   u32 fogParam3;                // .x
@@ -68,7 +70,22 @@ struct alignas(16) PixelShaderConstants
   // PS reproduces the fixed-function viewport transform: depth = near + vr_depth * range.
   float vr_screen_depth_near;
   float vr_screen_depth_range;
+  // Draw-ID pass (VR::AgentCapture): the index the frame's draw-ID uber pixel shader writes.
+  u32 vr_draw_id;
+  // Sky as Passthrough: each eye's horizon as a line in framebuffer pixels (x, y, 1), and .w 1 to
+  // test it. Where the line's value is not positive (below the horizon) the coverage stays opaque:
+  // only the sky above the horizon is a camera window. Not in savestates (rebuilt for every draw;
+  // PixelShaderManager::DoState stops before it, which keeps the savestate layout).
+  alignas(16) std::array<float4, 2> vr_sky_horizon;
+  // Sky as Passthrough: 1 for a 2D draw blended over the whole frame, a tint or a fade. Its
+  // coverage weight rises from 0 at blend alpha 0.25 to 1 at 0.75, so a faint tint leaves the
+  // camera feed clear (Super Mario Sunshine darkens its whole frame by a fifth, which kept a fifth
+  // of the coverage over the sky) and what it makes nearly opaque still covers it. Not in
+  // savestates either (set for every draw).
+  float vr_coverage_tint;
 };
+static_assert(offsetof(PixelShaderConstants, vr_sky_horizon) % 16 == 0,
+              "std140: a float4 array starts on 16 bytes");
 
 struct alignas(16) VertexShaderConstants
 {
@@ -153,12 +170,27 @@ struct alignas(16) GeometryShaderConstants
   std::array<float4, 4> head_projection{};
   // Head-locked virtual screen tuning params (cvr_head_params in shaders).
   // x = curvature amount (0 = flat)
-  // yzw = reserved.
+  // yz = perspective HUD scale (headlocked perspective HUD route)
+  // Screen Pane route: z = depth flattening (1 - depth strength: 0 = the game's depth spread,
+  // 1 = every vertex on the screen plane), w = reference W (the game depth that lands on the
+  // virtual screen).
   float4 head_locked_params{};
   // Copy of the VS viewport-sign and pixel-center correction for GS-built VR positions.
   float4 pixel_center_correction{};
   // Pane->frame NDC remap for sub-screen 3D viewports routed to the virtual screen
   // (cvr_pane_remap in shaders): ndc_frame = ndc_pane * xy + zw.
-  // Identity {1,1,0,0} for every draw whose NDC already spans the full screen.
+  // Identity {1,1,0,0} for every draw whose NDC already spans the full screen. On the perspective
+  // route, the view point's remap instead (vp.xy * xy + vp.z * zw): an N64 game's coordinates
+  // taken back to its camera (VR::CalculateVRN64ViewRemap), or a Scene placement.
   float4 vr_pane_remap{1.0f, 1.0f, 0.0f, 0.0f};
+  // Screen Pane clip rectangle in frame NDC (cvr_pane_clip in shaders): {left, right, bottom,
+  // top}, the game's scissor (VR::CalculateVRPaneClip). Wide open for every other draw.
+  // Rebuilt for every draw, so GeometryShaderManager::DoState leaves it out.
+  float4 vr_pane_clip{-1.0e6f, 1.0e6f, -1.0e6f, 1.0e6f};
+  // A texgen that is the vertex's place on the game's screen (cvr_screen_texgen in shaders,
+  // PerEyeScreenTexCoords): (s, t, q) = rows[i].xyz . (clip_x, clip_y, clip_w), computed with each
+  // eye's clip position on the perspective route. rows[0].w = 1 + the texgen's index, 0 = none;
+  // rows[1].w, rows[2].w = 1 when the game mirrors x, y (the eye's clip position is then taken of
+  // the vertex mirrored in view space, and mirrored back). Rebuilt for every draw.
+  std::array<float4, 3> vr_screen_texgen{};
 };

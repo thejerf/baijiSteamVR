@@ -16,11 +16,12 @@
 #include "Common/Thread.h"
 #include "Common/Timer.h"
 
-#include "Core/Core.h"
 #include "Core/Config/GraphicsSettings.h"
 
 #include "VideoBackends/Vulkan/VulkanContext.h"
 #include "VideoCommon/Constants.h"
+#include "VideoCommon/GPUDeviceLost.h"
+#include "VideoCommon/GPUWaitStats.h"
 #if defined(ANDROID) && defined(ENABLE_VR)
 #include "VideoCommon/VR/OpenXRManager.h"
 #endif
@@ -148,6 +149,14 @@ bool CommandBufferManager::CreateCommandBuffers(size_t swapchain_image_count)
       LOG_VULKAN_ERROR(res, "vkCreateSemaphore failed: ");
       return false;
     }
+
+    res = vkCreateSemaphore(device, &semaphore_create_info, nullptr,
+                            &resources.secondary_semaphore);
+    if (res != VK_SUCCESS)
+    {
+      LOG_VULKAN_ERROR(res, "vkCreateSemaphore failed: ");
+      return false;
+    }
   }
 
   m_present_semaphores.reserve(swapchain_image_count);
@@ -189,6 +198,8 @@ void CommandBufferManager::DestroyCommandBuffers()
 
     if (resources.semaphore != VK_NULL_HANDLE)
       vkDestroySemaphore(device, resources.semaphore, nullptr);
+    if (resources.secondary_semaphore != VK_NULL_HANDLE)
+      vkDestroySemaphore(device, resources.secondary_semaphore, nullptr);
 
     if (resources.fence != VK_NULL_HANDLE)
       vkDestroyFence(device, resources.fence, nullptr);
@@ -248,6 +259,7 @@ VkDescriptorPool CommandBufferManager::CreateDescriptorPool(u32 max_descriptor_s
 
 VkDescriptorSet CommandBufferManager::AllocateDescriptorSet(VkDescriptorSetLayout set_layout)
 {
+  AssertRecordingOwner("AllocateDescriptorSet");
   VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
   FrameResources& resources = GetCurrentFrameResources();
 
@@ -333,9 +345,12 @@ bool CommandBufferManager::CreateSubmitThread()
 
     const VkResult submit_result = SubmitCommandBuffer(
         submit.command_buffer_index, submit.present_swap_chain, submit.present_image_index);
+    CmdBufferResources& resources = m_command_buffers[submit.command_buffer_index];
     if (submit.post_submit_callback)
       submit.post_submit_callback(submit_result);
-    CmdBufferResources& resources = m_command_buffers[submit.command_buffer_index];
+    // Only now may the video thread query the fence: the StereoScreen callback above waits on it,
+    // and a buffer seen as completed is reused, which resets the fence.
+    resources.fence_submitted.store(true, std::memory_order_release);
     resources.waiting_for_submit.store(false, std::memory_order_release);
   });
 
@@ -362,12 +377,10 @@ void CommandBufferManager::WaitForWorkerThreadIdle()
   m_submit_thread.WaitForCompletion();
 }
 
-void CommandBufferManager::WaitForFenceCounter(u64 fence_counter)
+u32 CommandBufferManager::FindCommandBufferForFenceCounter(u64 fence_counter) const
 {
-  if (m_completed_fence_counter >= fence_counter)
-    return;
-
-  // Find the first command buffer which covers this counter value.
+  // Walk from the oldest buffer to the newest; the first one whose counter is at least the
+  // requested one holds that work.
   u32 index = (m_current_cmd_buffer + 1) % m_num_command_buffers;
   while (index != m_current_cmd_buffer)
   {
@@ -376,9 +389,52 @@ void CommandBufferManager::WaitForFenceCounter(u64 fence_counter)
 
     index = (index + 1) % m_num_command_buffers;
   }
+  return index;
+}
 
+void CommandBufferManager::WaitForFenceCounter(u64 fence_counter)
+{
+  if (m_completed_fence_counter >= fence_counter)
+    return;
+
+  const u32 index = FindCommandBufferForFenceCounter(fence_counter);
   ASSERT(index != m_current_cmd_buffer);
   WaitForCommandBufferCompletion(index);
+}
+
+bool CommandBufferManager::PollFenceCounter(u64 fence_counter)
+{
+  if (m_completed_fence_counter >= fence_counter)
+    return true;
+  // Nothing will ever complete after a device loss; report done so callers stop polling.
+  if (IsDeviceLost())
+    return true;
+
+  // Work still being recorded into the current buffer cannot be complete. Unlike
+  // WaitForFenceCounter's callers, a poller must not force a submit to make progress.
+  const u32 index = FindCommandBufferForFenceCounter(fence_counter);
+  if (index == m_current_cmd_buffer)
+    return false;
+
+  // The submit thread owns the fence until vkQueueSubmit has returned (the fence is externally
+  // synchronized there), and an unsubmitted fence cannot be signaled yet anyway.
+  CmdBufferResources& resources = m_command_buffers[index];
+  if (!resources.fence_submitted.load(std::memory_order_acquire))
+    return false;
+
+  const VkResult res = vkGetFenceStatus(g_vulkan_context->GetDevice(), resources.fence);
+  if (res == VK_NOT_READY)
+    return false;
+  if (res != VK_SUCCESS)
+  {
+    LOG_VULKAN_ERROR(res, "vkGetFenceStatus failed: ");
+    if (res == VK_ERROR_DEVICE_LOST)
+      HandleDeviceLost("vkGetFenceStatus");
+    return true;
+  }
+
+  OnCommandBufferCompleted(index);
+  return true;
 }
 
 void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
@@ -389,28 +445,62 @@ void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
   const u64 perf_start_us = Common::Timer::NowUs();
   CmdBufferResources& resources = m_command_buffers[index];
 
-  // Ensure this command buffer has been submitted.
-  if (resources.waiting_for_submit.load(std::memory_order_acquire))
+  // Most completion waits find the buffer already finished (the ring is several buffers deep), so
+  // check first: only a wait that actually blocks the video thread is reported to GPUWaitStats,
+  // which is meant to count real stalls. A buffer still queued for the submit thread has to be
+  // waited for, and its fence must not be queried before vkQueueSubmit returns.
+  bool signaled = false;
+  if (resources.fence_submitted.load(std::memory_order_acquire))
   {
-    WaitForWorkerThreadIdle();
-    ASSERT_MSG(VIDEO, !resources.waiting_for_submit.load(std::memory_order_relaxed),
-               "Submit thread is idle but command buffer is still waiting for submission!");
+    const VkResult status = vkGetFenceStatus(g_vulkan_context->GetDevice(), resources.fence);
+    if (status == VK_SUCCESS)
+    {
+      signaled = true;
+    }
+    else if (status != VK_NOT_READY)
+    {
+      LOG_VULKAN_ERROR(status, "vkGetFenceStatus failed: ");
+      if (status == VK_ERROR_DEVICE_LOST)
+      {
+        HandleDeviceLost("vkGetFenceStatus");
+        return;
+      }
+    }
   }
 
-  // Wait for this command buffer to be completed.
-  VkResult res =
-      vkWaitForFences(g_vulkan_context->GetDevice(), 1, &resources.fence, VK_TRUE, UINT64_MAX);
-  if (res != VK_SUCCESS)
+  if (!signaled)
   {
-    LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
-    if (res == VK_ERROR_DEVICE_LOST)
-      HandleDeviceLost("vkWaitForFences");
-    return;
+    // Ensure this command buffer has been submitted.
+    if (resources.waiting_for_submit.load(std::memory_order_acquire))
+    {
+      WaitForWorkerThreadIdle();
+      ASSERT_MSG(VIDEO, !resources.waiting_for_submit.load(std::memory_order_relaxed),
+                 "Submit thread is idle but command buffer is still waiting for submission!");
+    }
+
+    // Wait for this command buffer to be completed.
+    VkResult res =
+        vkWaitForFences(g_vulkan_context->GetDevice(), 1, &resources.fence, VK_TRUE, UINT64_MAX);
+    if (res != VK_SUCCESS)
+    {
+      LOG_VULKAN_ERROR(res, "vkWaitForFences failed: ");
+      if (res == VK_ERROR_DEVICE_LOST)
+        HandleDeviceLost("vkWaitForFences");
+      return;
+    }
+    VideoCommon::GPUWaitStats::RecordWait(Common::Timer::NowUs() - perf_start_us);
   }
 
+  OnCommandBufferCompleted(index);
+  g_vulkan_context->GetPerfCounters().fence_wait_us.fetch_add(
+      Common::Timer::NowUs() - perf_start_us, std::memory_order_relaxed);
+}
+
+void CommandBufferManager::OnCommandBufferCompleted(u32 index)
+{
   // Clean up any resources for command buffers between the last known completed buffer and this
   // now-completed command buffer. If we use >2 buffers, this may be more than one buffer.
-  const u64 now_completed_counter = resources.fence_counter;
+  const u64 now_completed_counter = m_command_buffers[index].fence_counter;
   u32 cleanup_index = (m_current_cmd_buffer + 1) % m_num_command_buffers;
   while (cleanup_index != m_current_cmd_buffer)
   {
@@ -429,8 +519,6 @@ void CommandBufferManager::WaitForCommandBufferCompletion(u32 index)
   }
 
   m_completed_fence_counter = now_completed_counter;
-  g_vulkan_context->GetPerfCounters().fence_wait_us.fetch_add(
-      Common::Timer::NowUs() - perf_start_us, std::memory_order_relaxed);
 }
 
 bool CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
@@ -497,6 +585,7 @@ bool CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
   // Submitting off-thread?
   if (submit_to_worker)
   {
+    resources.fence_submitted.store(false, std::memory_order_relaxed);
     resources.waiting_for_submit.store(true, std::memory_order_relaxed);
     // Push to the pending submit queue.
     m_submit_thread.Push(
@@ -505,11 +594,17 @@ bool CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
   }
   else
   {
+    // An earlier off-thread submit (and its post-submit callback, which on Quest can wait for the
+    // pacing thread) must finish first; that is part of what a blocking caller waits for.
+    const u64 idle_start_us = Common::Timer::NowUs();
     WaitForWorkerThreadIdle();
+    VideoCommon::GPUWaitStats::RecordWait(Common::Timer::NowUs() - idle_start_us);
 
     // Pass through to normal submission path.
+    resources.fence_submitted.store(false, std::memory_order_relaxed);
     const VkResult submit_result =
         SubmitCommandBuffer(m_current_cmd_buffer, present_swap_chain, present_image_index);
+    resources.fence_submitted.store(true, std::memory_order_release);
     if (post_submit_callback)
       post_submit_callback(submit_result);
     if (submit_result != VK_SUCCESS)
@@ -522,25 +617,34 @@ bool CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
 
   // VR perf diagnostics: once per ~5 s of presented frames, dump where the GPU thread's
   // CPU time went (this runs on the GPU thread only — the worker thread uses the inner
-  // SubmitCommandBuffer overload directly).
-  if (has_present)
+  // SubmitCommandBuffer overload directly). A frame is either a window present or, in
+  // direct-to-HMD mode, the OpenXR submit that advances the frame resources.
+  if (has_present || advance_to_next_frame)
   {
+    // Per-draw timers are only sampled while [VR] PerfCounters is on; refresh the gate here so
+    // toggling it does not need a restart. Counts are always accumulated.
+    auto& perf = g_vulkan_context->GetPerfCounters();
+    perf.timing_enabled.store(g_ActiveConfig.vr_perf_counters, std::memory_order_relaxed);
     static u64 s_perf_window_start_us = 0;
     static u32 s_perf_window_frames = 0;
     s_perf_window_frames++;
+    // One clock read per presented frame keeps the count-only stats (draws, cache hits, worker
+    // commands and drains) reportable even when the per-draw timers are off.
     const u64 now_us = Common::Timer::NowUs();
     if (s_perf_window_start_us == 0)
       s_perf_window_start_us = now_us;
     const u64 elapsed_us = now_us - s_perf_window_start_us;
     if (elapsed_us >= 5'000'000)
     {
-      auto& perf = g_vulkan_context->GetPerfCounters();
       const double frames = static_cast<double>(std::max<u32>(s_perf_window_frames, 1));
       WARN_LOG_FMT(VIDEO,
                    "VKPERF: frames={} wall={:.2f}ms/f submit={:.2f}ms/f (n={:.1f}/f) "
                    "fence_wait={:.2f}ms/f xr_swapchain={:.2f}ms/f uniforms={:.2f}ms/f "
                    "vtx_commit={:.2f}ms/f draw_bind={:.2f}ms/f draws={:.0f}/f "
-                   "pipelines_created={}",
+                   "pipelines_created={} sampler_cache_hit={:.0f}/f sampler_cache_miss={:.0f}/f "
+                   "worker: cmds={:.0f}/f drains={:.1f}/f drain_wait={:.2f}ms/f busy={:.2f}ms/f "
+                   "full_waits={} max_depth={} owner_violations={} "
+                   "efb_passes: load={:.1f}/f clear={:.1f}/f discard={:.1f}/f other_passes={:.1f}/f",
                    s_perf_window_frames, elapsed_us / 1000.0 / frames,
                    perf.submit_us.exchange(0, std::memory_order_relaxed) / 1000.0 / frames,
                    perf.submit_count.exchange(0, std::memory_order_relaxed) / frames,
@@ -550,7 +654,21 @@ bool CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
                    perf.vertex_commit_us.exchange(0, std::memory_order_relaxed) / 1000.0 / frames,
                    perf.draw_us.exchange(0, std::memory_order_relaxed) / 1000.0 / frames,
                    perf.draw_count.exchange(0, std::memory_order_relaxed) / frames,
-                   perf.pipelines_created.exchange(0, std::memory_order_relaxed));
+                   perf.pipelines_created.exchange(0, std::memory_order_relaxed),
+                   perf.sampler_cache_hits.exchange(0, std::memory_order_relaxed) / frames,
+                   perf.sampler_cache_misses.exchange(0, std::memory_order_relaxed) / frames,
+                   perf.worker_commands.exchange(0, std::memory_order_relaxed) / frames,
+                   perf.worker_drains.exchange(0, std::memory_order_relaxed) / frames,
+                   perf.worker_drain_wait_us.exchange(0, std::memory_order_relaxed) / 1000.0 /
+                       frames,
+                   perf.worker_busy_us.exchange(0, std::memory_order_relaxed) / 1000.0 / frames,
+                   perf.worker_full_waits.exchange(0, std::memory_order_relaxed),
+                   perf.worker_max_depth.exchange(0, std::memory_order_relaxed),
+                   perf.worker_owner_violations.load(std::memory_order_relaxed),
+                   perf.efb_load_passes.exchange(0, std::memory_order_relaxed) / frames,
+                   perf.efb_clear_passes.exchange(0, std::memory_order_relaxed) / frames,
+                   perf.efb_discard_passes.exchange(0, std::memory_order_relaxed) / frames,
+                   perf.other_passes.exchange(0, std::memory_order_relaxed) / frames);
       s_perf_window_frames = 0;
       s_perf_window_start_us = now_us;
     }
@@ -561,16 +679,21 @@ bool CommandBufferManager::SubmitCommandBuffer(bool submit_on_worker_thread,
     m_current_frame = (m_current_frame + 1) % NUM_FRAMES_IN_FLIGHT;
 
     // Wait for all command buffers that used the descriptor pool to finish
-    u32 cmd_buffer_index = (m_current_cmd_buffer + 1) % m_num_command_buffers;
-    while (cmd_buffer_index != m_current_cmd_buffer)
     {
-      CmdBufferResources& cmd_buffer = m_command_buffers[cmd_buffer_index];
-      if (cmd_buffer.frame_index == m_current_frame && cmd_buffer.fence_counter != 0 &&
-          cmd_buffer.fence_counter > m_completed_fence_counter)
+      // These waits are for an older frame's resources, whatever triggered this submit.
+      VideoCommon::GPUWaitStats::ScopedReason wait_reason(
+          VideoCommon::GPUWaitStats::Reason::FrameRecycle);
+      u32 cmd_buffer_index = (m_current_cmd_buffer + 1) % m_num_command_buffers;
+      while (cmd_buffer_index != m_current_cmd_buffer)
       {
-        WaitForCommandBufferCompletion(cmd_buffer_index);
+        CmdBufferResources& cmd_buffer = m_command_buffers[cmd_buffer_index];
+        if (cmd_buffer.frame_index == m_current_frame && cmd_buffer.fence_counter != 0 &&
+            cmd_buffer.fence_counter > m_completed_fence_counter)
+        {
+          WaitForCommandBufferCompletion(cmd_buffer_index);
+        }
+        cmd_buffer_index = (cmd_buffer_index + 1) % m_num_command_buffers;
       }
-      cmd_buffer_index = (cmd_buffer_index + 1) % m_num_command_buffers;
     }
 
     if (IsDeviceLost())
@@ -635,16 +758,37 @@ VkResult CommandBufferManager::SubmitCommandBuffer(u32 command_buffer_index,
     submit_info.pCommandBuffers = &resources.command_buffers[1];
   }
 
+  const bool has_secondary = resources.secondary_swap_chain != VK_NULL_HANDLE;
+  std::array<VkSemaphore, 2> wait_semaphores;
+  std::array<VkPipelineStageFlags, 2> wait_stages;
+  u32 wait_count = 0;
   if (resources.semaphore_used)
   {
-    submit_info.pWaitSemaphores = &resources.semaphore;
-    submit_info.waitSemaphoreCount = 1;
+    wait_semaphores[wait_count] = resources.semaphore;
+    wait_stages[wait_count++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  }
+  if (has_secondary)
+  {
+    wait_semaphores[wait_count] = resources.secondary_semaphore;
+    wait_stages[wait_count++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+  }
+  if (wait_count > 0)
+  {
+    submit_info.pWaitSemaphores = wait_semaphores.data();
+    submit_info.pWaitDstStageMask = wait_stages.data();
+    submit_info.waitSemaphoreCount = wait_count;
   }
 
+  std::array<VkSemaphore, 2> signal_semaphores;
+  u32 signal_count = 0;
   if (present_swap_chain != VK_NULL_HANDLE)
+    signal_semaphores[signal_count++] = m_present_semaphores[present_image_index];
+  if (has_secondary)
+    signal_semaphores[signal_count++] = resources.secondary_present_semaphore;
+  if (signal_count > 0)
   {
-    submit_info.signalSemaphoreCount = 1;
-    submit_info.pSignalSemaphores = &m_present_semaphores[present_image_index];
+    submit_info.signalSemaphoreCount = signal_count;
+    submit_info.pSignalSemaphores = signal_semaphores.data();
   }
 
   {
@@ -703,12 +847,38 @@ VkResult CommandBufferManager::SubmitCommandBuffer(u32 command_buffer_index,
 #endif
       }
     }
+
+    if (has_secondary)
+    {
+      const VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+                                             nullptr,
+                                             1,
+                                             &resources.secondary_present_semaphore,
+                                             1,
+                                             &resources.secondary_swap_chain,
+                                             &resources.secondary_image_index,
+                                             nullptr};
+      const VkResult result =
+          vkQueuePresentKHR(g_vulkan_context->GetPresentQueue(), &present_info);
+      m_last_secondary_present_result.store(result, std::memory_order_release);
+      if (result == VK_ERROR_DEVICE_LOST)
+        HandleDeviceLost("vkQueuePresentKHR (secondary)");
+    }
   }
 
   auto& perf = g_vulkan_context->GetPerfCounters();
   perf.submit_us.fetch_add(Common::Timer::NowUs() - perf_start_us, std::memory_order_relaxed);
   perf.submit_count.fetch_add(1, std::memory_order_relaxed);
   return IsDeviceLost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
+
+void CommandBufferManager::SetCurrentSecondaryPresent(VkSwapchainKHR swap_chain, u32 image_index,
+                                                      VkSemaphore present_semaphore)
+{
+  CmdBufferResources& resources = m_command_buffers[m_current_cmd_buffer];
+  resources.secondary_swap_chain = swap_chain;
+  resources.secondary_image_index = image_index;
+  resources.secondary_present_semaphore = present_semaphore;
 }
 
 void CommandBufferManager::BeginCommandBuffer()
@@ -720,9 +890,14 @@ void CommandBufferManager::BeginCommandBuffer()
   const u32 next_buffer_index = (m_current_cmd_buffer + 1) % m_num_command_buffers;
   CmdBufferResources& resources = m_command_buffers[next_buffer_index];
 
-  // Wait for the GPU to finish with all resources for this command buffer.
+  // Wait for the GPU to finish with all resources for this command buffer. This is the ring
+  // rotation stall (too few buffers for the GPU's latency), not the wait of whoever submitted.
   if (resources.fence_counter > m_completed_fence_counter)
+  {
+    VideoCommon::GPUWaitStats::ScopedReason wait_reason(
+        VideoCommon::GPUWaitStats::Reason::FrameRecycle);
     WaitForCommandBufferCompletion(next_buffer_index);
+  }
   if (IsDeviceLost())
     return;
 
@@ -749,6 +924,8 @@ void CommandBufferManager::BeginCommandBuffer()
   // Reset upload command buffer state
   resources.init_command_buffer_used = false;
   resources.semaphore_used = false;
+  resources.secondary_swap_chain = VK_NULL_HANDLE;
+  resources.secondary_present_semaphore = VK_NULL_HANDLE;
   resources.fence_counter = m_next_fence_counter++;
   resources.frame_index = m_current_frame;
   m_current_cmd_buffer = next_buffer_index;
@@ -770,7 +947,7 @@ void CommandBufferManager::HandleDeviceLost(std::string_view operation)
                 m_completed_fence_counter, static_cast<int>(m_last_present_result));
   if (g_vulkan_context)
     g_vulkan_context->LogDeviceFaultInfo();
-  Core::QueueHostJob([](Core::System& system) { Core::Stop(system); }, true);
+  VideoCommon::ReportGPUDeviceLost("Vulkan", operation);
 }
 
 void CommandBufferManager::DeferBufferViewDestruction(VkBufferView object)
@@ -806,6 +983,13 @@ void CommandBufferManager::DeferPipelineDestruction(VkPipeline object)
   CmdBufferResources& cmd_buffer_resources = GetCurrentCmdBufferResources();
   cmd_buffer_resources.cleanup_resources.push_back(
       [object] { vkDestroyPipeline(g_vulkan_context->GetDevice(), object, nullptr); });
+}
+
+void CommandBufferManager::DeferDescriptorPoolDestruction(VkDescriptorPool object)
+{
+  CmdBufferResources& cmd_buffer_resources = GetCurrentCmdBufferResources();
+  cmd_buffer_resources.cleanup_resources.push_back(
+      [object] { vkDestroyDescriptorPool(g_vulkan_context->GetDevice(), object, nullptr); });
 }
 
 void CommandBufferManager::DeferImageViewDestruction(VkImageView object)
